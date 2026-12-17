@@ -30,8 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rnareact.data.motif_context import (  # noqa: E402
     add_motifs, structure_index, validate_against)
 from rnareact.eval.distance_regression import (  # noqa: E402
-    FEATURES, aggregate_pairs, leave_one_group_out, motif_transferability,
-    shuffled_control, variance_explained_by_motif)
+    FEATURES, aggregate_pairs, leave_one_group_out, motif_baseline,
+    motif_transferability, shuffled_control, variance_explained_by_motif)
 from rnareact.eval.leakage import (  # noqa: E402
     leakage_summary, merge_same_molecule, overlap_report)
 
@@ -111,9 +111,18 @@ def main(argv: list[str] | None = None) -> int:
 
     # 4 -- variance the motif alone explains
     ve = variance_explained_by_motif(agg)
-    print("\ndistance variance explained by sequence motif alone:")
+    mb = motif_baseline(agg)
+    print("\nwhat the sequence motif alone buys:")
+    print(f"  {'':<9} {'naive':>8} {'cross-validated':>16} {'MAE':>8} {'SD':>7}")
     for ap_name, v in sorted(ve.items()):
-        print(f"  {ap_name:<9} n={v['n']:>4}  {v['explained_by_motif']:.1%}")
+        b = mb.get(ap_name, {})
+        print(f"  {ap_name:<9} {v['explained_by_motif']:>7.1%} "
+              f"{b.get('cv_R2', float('nan')):>16.3f} "
+              f"{b.get('MAE', float('nan')):>7.2f} A "
+              f"{b.get('distance_sd', float('nan')):>5.2f} A")
+    print("  naive counts a motif seen once as perfectly explained; "
+          "cross-validated\n  predicts a held-out pair from the others "
+          "sharing its motif.")
 
     # 5 -- the fits, by family and by molecule, each against its own control
     rows = []
@@ -150,7 +159,8 @@ def main(argv: list[str] | None = None) -> int:
           f"{tr['rows_total']} rows carry a motif seen in more than one")
     (out / "summary.json").write_text(json.dumps(
         {"leakage": {k: v for k, v in summary.items() if k != "merged_groups"},
-         "variance_explained_by_motif": ve, "motif_transfer": tr}, indent=2))
+         "variance_explained_by_motif": ve, "motif_baseline": mb,
+         "motif_transfer": tr}, indent=2))
 
     if not args.skip_figure:
         from rnareact.eval.figures import leakage_figure

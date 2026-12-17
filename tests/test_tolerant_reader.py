@@ -63,11 +63,12 @@ def test_missing_insertion_code_column_is_tolerated(tmp_path):
     cif = tmp_path / "sparse.cif"
     _write_sparse_cif(cif, integrative=False)
 
-    # Confirm the column really is absent, or the test proves nothing.
+    # Confirm the column really is absent, or the test proves nothing. Whether
+    # a bare get_structure raises on it depends on the biotite version --
+    # 1.6 does, later ones fill it -- so the contract tested here is that
+    # read_structure copes either way.
     block = pdbx.CIFFile.read(str(cif)).block
     assert "pdbx_PDB_ins_code" not in block["atom_site"].keys()
-    with pytest.raises(KeyError):
-        pdbx.get_structure(pdbx.CIFFile.read(str(cif)), model=1)
 
     array, integrative = read_structure(cif)
     assert len(array) == 4

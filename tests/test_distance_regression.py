@@ -118,3 +118,68 @@ def test_motif_transferability_counts_single_molecule_motifs():
     assert tr["in_one_molecule"] == 2        # y and z
     assert tr["in_two"] == 1                 # x
     assert tr["rows_with_transferable_motif"] == 2
+
+
+class TestMotifBaseline:
+    """The naive variance share counts a motif seen once as fully explained.
+
+    With 53 of 145 motifs holding a single structural pair, that inflated the
+    P-P figure from 0.81 to 0.91. The cross-validated form predicts a held-out
+    pair from the others sharing its motif, which is what a lookup table can
+    actually do.
+    """
+
+    def _table(self, rows):
+        return pd.DataFrame([
+            {"pair_id": f"p{i}", "atom_pair": "P-P", "motif": m,
+             "distance": d} for i, (m, d) in enumerate(rows)])
+
+    def test_a_motif_seen_once_contributes_nothing(self):
+        from rnareact.eval.distance_regression import motif_baseline
+        # Two recurring motifs, plus singletons that the naive measure would
+        # score as perfect.
+        rows = [("a", 10.0), ("a", 10.2), ("b", 20.0), ("b", 19.8)]
+        rows += [(f"solo{i}", 15.0 + i) for i in range(6)]
+        out = motif_baseline(self._table(rows))["P-P"]
+        assert out["pairs"] == 10
+        assert out["pairs_in_recurring_motifs"] == 4, "singletons are excluded"
+
+    def test_a_predictive_motif_scores_high(self):
+        from rnareact.eval.distance_regression import motif_baseline
+        rows = [(m, base + j * 0.05)
+                for m, base in (("a", 10.0), ("b", 20.0), ("c", 30.0))
+                for j in range(4)]
+        out = motif_baseline(self._table(rows))["P-P"]
+        assert out["cv_R2"] > 0.95
+        assert out["MAE"] < 0.2
+
+    def test_an_uninformative_motif_scores_at_or_below_zero(self):
+        from rnareact.eval.distance_regression import motif_baseline
+        rng = np.random.default_rng(0)
+        rows = [(f"m{i % 4}", float(rng.normal(15, 3))) for i in range(40)]
+        out = motif_baseline(self._table(rows))["P-P"]
+        assert out["cv_R2"] < 0.3
+
+    def test_repeated_measurements_of_one_pair_are_not_counted_twice(self):
+        from rnareact.eval.distance_regression import motif_baseline
+        t = pd.DataFrame([
+            {"pair_id": "p1", "atom_pair": "P-P", "motif": "a", "distance": 10.0},
+            {"pair_id": "p1", "atom_pair": "P-P", "motif": "a", "distance": 10.0},
+            {"pair_id": "p2", "atom_pair": "P-P", "motif": "a", "distance": 12.0},
+            {"pair_id": "p3", "atom_pair": "P-P", "motif": "b", "distance": 20.0},
+            {"pair_id": "p4", "atom_pair": "P-P", "motif": "b", "distance": 21.0},
+        ])
+        out = motif_baseline(t)["P-P"]
+        assert out["pairs"] == 4, "p1 appears twice but is one pair"
+
+    def test_naive_measure_exceeds_the_cross_validated_one(self):
+        """The whole reason this function exists."""
+        from rnareact.eval.distance_regression import (
+            motif_baseline, variance_explained_by_motif)
+        rows = [("a", 10.0 + j) for j in range(4)]
+        rows += [("b", 20.0 + j) for j in range(4)]
+        rows += [(f"solo{i}", 15.0 + 2 * i) for i in range(8)]
+        t = self._table(rows)
+        naive = variance_explained_by_motif(t)["P-P"]["explained_by_motif"]
+        honest = motif_baseline(t)["P-P"]["cv_R2"]
+        assert naive > honest

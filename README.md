@@ -23,9 +23,13 @@ molecules, and the same fit to R^2 = 0.005.
 
 Two further findings bound the question rather than the method:
 
-* **Sequence motif alone explains 91-93% of the distance variance.** Knowing
-  the 3-mer context on both strands pins a P-P distance to a residual SD of
-  0.93 A against a total of 3.1 A. Reactivity is competing with a lookup table.
+* **A sequence-motif lookup table predicts the distance better than any
+  reactivity model here.** Predicting a held-out pair from the other pairs
+  sharing its 3-mer context on both strands gives R^2 = 0.81 for P-P at an MAE
+  of 0.63 A, against a distance SD of 3.24 A. (The raw within-motif variance
+  share is 91%, but that counts a motif seen once as perfectly explained; 53 of
+  145 motifs hold a single pair, so the cross-validated figure is the one to
+  quote.) Reactivity scored at or below zero on the same folds.
 * **Motifs do not transfer.** 117 of 145 occur in exactly one molecule, so
   there is almost nothing for a within-motif relationship to generalise to.
 

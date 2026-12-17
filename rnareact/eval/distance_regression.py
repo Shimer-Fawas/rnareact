@@ -142,6 +142,52 @@ def shuffled_control(table, features=FEATURES, group_col: str = "group",
             "scores": [float(s) for s in scores]}
 
 
+def motif_baseline(table, motif_col: str = "motif",
+                   pair_col: str = "pair_id") -> dict:
+    """What a sequence-motif lookup table actually buys, cross-validated.
+
+    ``variance_explained_by_motif`` is the naive quantity: it counts a motif
+    seen once as perfectly explained, because a single observation has no
+    variance. With 53 of 145 motifs holding one structural pair that inflates
+    the figure from 0.81 to 0.91 on the P-P panel.
+
+    This predicts each held-out pair from the mean of the *other* pairs
+    sharing its motif, which is what a lookup table can really do, and counts
+    only motifs that recur. On the joined data it gives R^2 = 0.81 for P-P at
+    an MAE of 0.63 A against a distance SD of 3.24 A -- the baseline any
+    reactivity model has to beat, and reactivity scored at or below zero.
+
+    One row per structural pair: a pair measured under several probes carries
+    the same distance each time and would otherwise count repeatedly.
+    """
+    out = {}
+    unique = table.drop_duplicates(subset=[pair_col])
+    for atom_pair, d in unique.groupby("atom_pair"):
+        counts = d.groupby(motif_col)[pair_col].nunique()
+        recurring = d[d[motif_col].map(counts) >= 2]
+        preds, truth = [], []
+        for _motif, m in recurring.groupby(motif_col):
+            vals = m["distance"].to_numpy(float)
+            for k in range(len(vals)):
+                preds.append(float(np.delete(vals, k).mean()))
+                truth.append(float(vals[k]))
+        if len(truth) > 5:
+            t, p_ = np.asarray(truth), np.asarray(preds)
+            ss_res = float(((t - p_) ** 2).sum())
+            ss_tot = float(((t - t.mean()) ** 2).sum())
+            r2 = 1 - ss_res / ss_tot if ss_tot else float("nan")
+            mae = float(np.abs(t - p_).mean())
+        else:
+            r2 = mae = float("nan")
+        out[str(atom_pair)] = {
+            "pairs": int(d[pair_col].nunique()),
+            "pairs_in_recurring_motifs": int(len(recurring)),
+            "cv_R2": r2, "MAE": mae,
+            "distance_sd": float(d["distance"].std()),
+        }
+    return out
+
+
 def motif_transferability(table, motif_col: str = "motif",
                           group_col: str = "group") -> dict:
     """How far a motif vocabulary reaches across molecules.
