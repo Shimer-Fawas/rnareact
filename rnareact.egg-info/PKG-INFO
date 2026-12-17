@@ -1,0 +1,5 @@
+Metadata-Version: 2.4
+Name: rnareact
+Version: 0.1.0
+Summary: Reactivity-conditioned RNA 3D structure prediction
+Requires-Python: >=3.10

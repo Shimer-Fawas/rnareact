@@ -1,0 +1,7 @@
+# Installed by `bash env/setup.sh --gpu`, needed from the training steps on.
+# torch is pinned to the cu121 wheel, which is right for A100 on CUDA 12.x.
+torch==2.4.1
+einops==0.8.0
+transformers==4.44.2
+safetensors==0.4.5
+wandb==0.17.9

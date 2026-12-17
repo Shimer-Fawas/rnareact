@@ -1,0 +1,30 @@
+# Data: downloaded or derived, never committed. The leading slash matters --
+# a bare "data/" would also match rnareact/data/ (source) and tests/data/
+# (fixtures), silently dropping both from the repository.
+/data/
+!/data/.gitkeep
+
+# Analysis outputs, likewise reproducible.
+/results/
+*.partial.parquet
+*.annotator.log
+
+# Environments and caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.cache/
+.venv/
+/env/rnareact/
+/third_party/
+/weights/
+/runs/
+/wandb/
+*.pt
+*.ckpt
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store

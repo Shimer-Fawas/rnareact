@@ -1,0 +1,49 @@
+# rnareact, phase 1-3: data pipeline and evaluation. CPU only.
+#
+# Two pins here are load-bearing; do not relax either:
+#
+#   numpy=1.26.4  -- pandas, scipy, pyarrow and mdtraj in this env are conda
+#                    builds compiled against the numpy 1.x binary interface.
+#                    numpy 2.x breaks it, sometimes loudly and sometimes with
+#                    quietly wrong arrays. numpy is also repeated in the pip
+#                    section so pip's resolver cannot move it.
+#   mdtraj=1.9.9  -- 1.11.x declares numpy>=2, which is how pip gets talked
+#                    into replacing conda's numpy.
+#
+# GPU extras are in env/requirements-gpu.txt, installed by setup.sh --gpu.
+name: rnareact
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.11
+  - pip
+  # setuptools 81+ dropped pkg_resources, which both mdtraj 1.9.9 and
+  # barnaba 0.1.9 import at module load. Without this pin they both raise
+  # ModuleNotFoundError and every structure fails to annotate.
+  - setuptools<81
+  - numpy=1.26.4
+  - scipy=1.13.*
+  - pandas=2.2.*
+  - pyarrow=16.*
+  - mdtraj=1.9.9
+  - scikit-learn=1.5.*     # barnaba needs it; from conda so pip need not resolve
+  - future                 # barnaba needs it
+  - matplotlib=3.8.*
+  - tqdm
+  - pyyaml
+  - requests
+  - pytest
+  - cd-hit=4.8.1           # sequence-identity clustering for the split
+  - infernal=1.1.4         # Rfam family assignment for the orphan set
+  - viennarna=2.6.*        # SHAPE-directed folding, the arm-B baseline
+  - pip:
+      # Pinned first so pip's resolver treats numpy as fixed and leaves
+      # conda's copy alone. Same version, so the ABI is unchanged either way.
+      - numpy==1.26.4
+      # biotite 1.6.0 is the last release supporting Python 3.11; 2.x needs
+      # 3.12+. Verified: identical pair detection on PDB 1EHZ.
+      - biotite==1.6.0
+      - biopython==1.84
+      # barnaba is installed by setup.sh with --no-deps, not here: a pip
+      # failure inside environment.yml aborts the whole env creation.
