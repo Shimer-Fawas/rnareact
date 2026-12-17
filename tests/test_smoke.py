@@ -98,19 +98,20 @@ def test_conditioning_leaves_pretrained_predictions_unchanged():
 
 @needs_rinalmo
 def test_rinalmo_emits_1280_dimensional_embeddings():
-    config_mod = pytest.importorskip("rinalmo.config")
-    model_mod = pytest.importorskip("rinalmo.model.model")
+    """Works with or without a flash-attn build; load_rinalmo stubs it if absent."""
+    pytest.importorskip("rinalmo.config")
+    from rnareact.model.language_model import load_rinalmo
 
-    cfg = config_mod.model_config("giga")
-    assert cfg.globals.embed_dim == RINALMO_DIM
-    model = model_mod.RiNALMo(cfg)
-    ckpt = torch.load(RINALMO_CKPT, map_location="cpu", weights_only=False)
-    model.load_state_dict(ckpt.get("state_dict", ckpt), strict=False)
-    model.eval()
+    model, info = load_rinalmo(str(RINALMO_CKPT), variant="giga")
+    print(f"flash_attn stubbed: {info['flash_attn_stubbed']}, "
+          f"use_flash_attn: {info['use_flash_attn']}")
+    assert info["embed_dim"] == RINALMO_DIM
+    # A checkpoint that matches should leave no unexpected keys; missing keys
+    # for the LM head are fine, we only use representations.
+    assert not info["unexpected_keys"], info["unexpected_keys"][:10]
 
-    tokens = torch.zeros(1, 16, dtype=torch.long)
     with torch.no_grad():
-        out = model(tokens, need_attn_weights=False)
+        out = model(torch.zeros(1, 16, dtype=torch.long), need_attn_weights=False)
     rep = out["representation"] if isinstance(out, dict) else out
     assert rep.shape[-1] == RINALMO_DIM, rep.shape
 
@@ -124,11 +125,12 @@ def test_language_model_swap_reports_its_confound():
     """
     from rnareact.model.language_model import swap_language_model
 
-    config_mod = pytest.importorskip("rinalmo.config")
-    model_mod = pytest.importorskip("rinalmo.model.model")
+    pytest.importorskip("rinalmo.config")
+
+    from rnareact.model.language_model import load_rinalmo
 
     rhofold, _, _ = _load_rhofold()
-    rinalmo = model_mod.RiNALMo(config_mod.model_config("giga"))
+    rinalmo, _ = load_rinalmo(str(RINALMO_CKPT), variant="giga")
     report = swap_language_model(rhofold, rinalmo, variant="giga")
 
     assert report.embed_dim == RINALMO_DIM

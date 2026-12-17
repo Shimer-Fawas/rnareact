@@ -7,6 +7,8 @@ checks the real model against the same contract on the GPU box, so a change
 upstream fails there rather than silently here.
 """
 
+import types
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -360,3 +362,73 @@ class TestLanguageModelSwap:
         model.msa_embedder.rna_fm = None
         with pytest.raises(ValueError, match="rna_fm disabled"):
             swap_language_model(model, self._Rinalmo())
+
+
+class TestFlashAttnStub:
+    """RiNALMo imports flash_attn unconditionally but uses it only when
+    use_flash_attn is True. These tests pin the stub's contract; the real
+    import chain is exercised in tests/test_smoke.py."""
+
+    def setup_method(self):
+        import sys
+        self._saved = {k: v for k, v in sys.modules.items() if k.startswith("flash_attn")}
+        for key in list(sys.modules):
+            if key.startswith("flash_attn"):
+                del sys.modules[key]
+
+    def teardown_method(self):
+        import sys
+        for key in list(sys.modules):
+            if key.startswith("flash_attn"):
+                del sys.modules[key]
+        sys.modules.update(self._saved)
+
+    def test_stub_satisfies_every_import_rinalmo_makes(self):
+        from rnareact.model.language_model import install_flash_attn_stub
+
+        install_flash_attn_stub(force=True)
+        from flash_attn import flash_attn_qkvpacked_func, flash_attn_varlen_qkvpacked_func
+        from flash_attn.bert_padding import pad_input, unpad_input
+        from flash_attn.layers.rotary import RotaryEmbedding
+
+        assert all(callable(f) for f in (
+            flash_attn_qkvpacked_func, flash_attn_varlen_qkvpacked_func,
+            pad_input, unpad_input, RotaryEmbedding,
+        ))
+
+    def test_stub_raises_rather_than_silently_misbehaving(self):
+        from rnareact.model.language_model import install_flash_attn_stub
+
+        install_flash_attn_stub(force=True)
+        import flash_attn
+        from flash_attn.layers.rotary import RotaryEmbedding
+
+        with pytest.raises(RuntimeError, match="flash-attn is not installed"):
+            flash_attn.flash_attn_qkvpacked_func(None)
+        with pytest.raises(RuntimeError, match="flash-attn is not installed"):
+            RotaryEmbedding(dim=8)
+
+    def test_stub_is_not_mistaken_for_the_real_package(self):
+        """The bug this pins: once stubbed, flash_attn is importable, so an
+        importability check reports the real package as present and re-enables
+        the flash path on a box that cannot build it."""
+        from rnareact.model.language_model import (
+            flash_attn_is_real,
+            install_flash_attn_stub,
+        )
+
+        assert install_flash_attn_stub(force=True) is True
+        assert flash_attn_is_real() is False
+        assert install_flash_attn_stub() is True  # idempotent, still stubbed
+
+    def test_stub_defers_to_a_real_installation(self):
+        import sys
+
+        from rnareact.model.language_model import (
+            flash_attn_is_real,
+            install_flash_attn_stub,
+        )
+
+        sys.modules["flash_attn"] = types.ModuleType("flash_attn")  # pretend it is real
+        assert flash_attn_is_real() is True
+        assert install_flash_attn_stub() is False
