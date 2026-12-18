@@ -19,6 +19,26 @@ from ..model.heads import masked_cross_entropy
 from .loop import masked_distance_loss
 
 
+def move_batch(batch: dict, device) -> dict:
+    """Move every tensor in the batch, including those nested in dicts.
+
+    collate builds on CPU and the forward moved only tokens and fm_tokens, so
+    the targets reached cross_entropy still on CPU and it refused. Anything
+    that is not a tensor (the source id, the sequence, the length) is passed
+    through untouched.
+    """
+    def move(value):
+        if torch.is_tensor(value):
+            return value.to(device)
+        if isinstance(value, dict):
+            return {k: move(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(move(v) for v in value)
+        return value
+
+    return {key: move(value) for key, value in batch.items()}
+
+
 def trunk_forward(model, batch: dict, *, device: str = "cpu") -> torch.Tensor:
     """Run the embedder and the E2Eformer only, returning pair_fea.
 
@@ -37,7 +57,7 @@ def trunk_forward(model, batch: dict, *, device: str = "cpu") -> torch.Tensor:
     tokens = batch["tokens"].to(device)
     fm_tokens = batch["fm_tokens"].to(device)
 
-    msa_fea, pair_fea = model.msa_embedder.forward(
+    msa_fea, pair_fea = model.msa_embedder.forward(  # noqa: E501
         tokens=tokens, rna_fm_tokens=fm_tokens, is_BKL=True
     )
     msa_fea, pair_fea, _single = model.e2eformer(
@@ -169,10 +189,13 @@ def train_step(
     heads.train()
     optimizer.zero_grad(set_to_none=True)
 
+    # Everything the losses touch has to be on the same device as the logits.
+    batch = move_batch(batch, device)
+
     if arm.get("reactivity") == "learned":
         target = getattr(model, "module", model)
         target.set_reactivity(
-            reactivity=batch["reactivity"].to(device),
+            reactivity=batch["reactivity"],
             mask=batch.get("reactivity_mask", None),
             probe=batch.get("probe", None),
         )

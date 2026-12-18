@@ -307,3 +307,63 @@ class TestTrunkForward:
             last = logged["total"]
         assert logged["recycles"] == 1
         assert last < first * 0.8, f"did not learn: {first:.3f} -> {last:.3f}"
+
+
+class TestMoveBatch:
+    """Regression: collate builds on CPU and only tokens/fm_tokens were moved,
+    so the targets reached cross_entropy on CPU and it refused."""
+
+    class Tracker:
+        """Stands in for a tensor and records that .to() was called on it."""
+
+        def __init__(self):
+            self.moved_to = None
+
+        def to(self, device):
+            self.moved_to = device
+            return self
+
+    def test_every_nested_tensor_is_moved(self, monkeypatch):
+        import rnareact.train.step as step_mod
+
+        trackers = {
+            "tokens": self.Tracker(),
+            "fm_tokens": self.Tracker(),
+            "reactivity": self.Tracker(),
+            "lw_labels": self.Tracker(),
+            "lw_mask": self.Tracker(),
+        }
+        nested = {p: self.Tracker() for p in ("P_P", "O3p_C2p")}
+        masks = {p: self.Tracker() for p in ("P_P", "O3p_C2p")}
+        batch = {**trackers, "distance_targets": nested, "distance_masks": masks,
+                 "source": "1ABC", "sequence": "ACGU", "length": 4}
+
+        monkeypatch.setattr(step_mod.torch, "is_tensor",
+                            lambda v: isinstance(v, TestMoveBatch.Tracker))
+        moved = step_mod.move_batch(batch, "cuda:0")
+
+        for name, tracker in trackers.items():
+            assert tracker.moved_to == "cuda:0", f"{name} was left behind"
+        for name, tracker in {**nested, **masks}.items():
+            assert tracker.moved_to == "cuda:0", f"nested {name} was left behind"
+        assert moved["source"] == "1ABC" and moved["length"] == 4
+
+    def test_real_batch_round_trips_on_cpu(self):
+        from rnareact.train.step import move_batch
+
+        batch = make_batch()
+        moved = move_batch(batch, "cpu")
+        assert moved["tokens"].device.type == "cpu"
+        for name, tensor in moved["distance_targets"].items():
+            assert tensor.device.type == "cpu", name
+        assert moved["sequence"] == batch["sequence"]
+
+    def test_losses_see_one_device(self):
+        """The whole point: logits and targets must agree."""
+        from rnareact.train.step import compute_losses, move_batch
+
+        heads = make_heads().eval()
+        batch = move_batch(make_batch(), "cpu")
+        pair = torch.randn(1, LENGTH, LENGTH, C_Z)
+        total, _ = compute_losses(pair, heads, batch)
+        assert torch.isfinite(total)
