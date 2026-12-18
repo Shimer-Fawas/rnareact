@@ -19,6 +19,37 @@ from ..model.heads import masked_cross_entropy
 from .loop import masked_distance_loss
 
 
+def trunk_forward(model, batch: dict, *, device: str = "cpu") -> torch.Tensor:
+    """Run the embedder and the E2Eformer only, returning pair_fea.
+
+    The auxiliary distance and Leontis-Westhof losses are computed from the
+    pair representation. RhoFold+'s structure module and its ten recycles
+    contribute nothing to them, yet a full forward builds, retains and
+    backpropagates all of it: on a 40 GB A100 that exhausted memory at L = 128,
+    batch 1, inside refinenet.
+
+    This path keeps the conditioning, because the reactivity conditioner wraps
+    msa_embedder and is therefore still in the call below. What it does not do
+    is train the structure module -- that needs a coordinate loss (FAPE), which
+    this project does not yet compute. Until it does, running the structure
+    module during training is cost without effect.
+    """
+    tokens = batch["tokens"].to(device)
+    fm_tokens = batch["fm_tokens"].to(device)
+
+    msa_fea, pair_fea = model.msa_embedder.forward(
+        tokens=tokens, rna_fm_tokens=fm_tokens, is_BKL=True
+    )
+    msa_fea, pair_fea, _single = model.e2eformer(
+        m=msa_fea,
+        z=pair_fea,
+        msa_mask=torch.ones(msa_fea.shape[:3], device=msa_fea.device),
+        pair_mask=torch.ones(pair_fea.shape[:3], device=pair_fea.device),
+        chunk_size=None,
+    )
+    return pair_fea
+
+
 class PairFeatureTap:
     """Capture the pair representation that the E2Eformer returns.
 
@@ -126,6 +157,7 @@ def train_step(
     precision: str = "bf16",
     grad_clip: float = 1.0,
     device: str = "cpu",
+    forward_mode: str = "trunk",
 ) -> dict[str, float]:
     """One optimisation step. Returns the logged losses.
 
@@ -151,12 +183,22 @@ def train_step(
         else contextlib.nullcontext()
     )
 
-    with PairFeatureTap(find_e2eformer(model)) as tap, autocast:
-        model(batch["tokens"].to(device), batch["fm_tokens"].to(device),
-              batch["sequence"])
-        # bf16 autocast leaves the pair track in bf16; the heads' cross entropy
-        # is computed in fp32 so a 36-way softmax does not lose resolution.
-        loss, logged = compute_losses(tap.require().float(), heads, batch)
+    inner = getattr(model, "module", model)
+    inner = getattr(inner, "rhofold", inner)
+
+    if forward_mode == "trunk":
+        with autocast:
+            pair_fea = trunk_forward(inner, batch, device=device)
+            # bf16 autocast leaves the pair track in bf16; the heads' cross
+            # entropy runs in fp32 so a 36-way softmax keeps its resolution.
+            loss, logged = compute_losses(pair_fea.float(), heads, batch)
+        logged["recycles"] = 1
+    else:
+        with PairFeatureTap(find_e2eformer(model)) as tap, autocast:
+            model(batch["tokens"].to(device), batch["fm_tokens"].to(device),
+                  batch["sequence"])
+            loss, logged = compute_losses(tap.require().float(), heads, batch)
+        logged["recycles"] = tap.calls
 
     loss.backward()
     if grad_clip:
@@ -167,5 +209,4 @@ def train_step(
                 torch.nn.utils.clip_grad_norm_(trainable, grad_clip)
             )
     optimizer.step()
-    logged["recycles"] = tap.calls
     return logged

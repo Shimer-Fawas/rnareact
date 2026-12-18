@@ -66,6 +66,14 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true",
                         help="continue from the newest checkpoint in --out")
     parser.add_argument("--precision", default="bf16", choices=("bf16", "fp32"))
+    parser.add_argument("--forward", default="trunk", choices=("trunk", "full"),
+                        help="trunk: embedder + E2Eformer only, which is all the "
+                             "auxiliary losses depend on. full: the structure "
+                             "module and all recycles too, which needs far more "
+                             "memory and trains nothing extra until a coordinate "
+                             "loss exists.")
+    parser.add_argument("--holdout", type=float, default=0.1,
+                        help="fraction held out when --splits is not given")
     parser.add_argument("--no-stop-when-done", action="store_true",
                         help="leave the GCE instance running after the run")
     parser.add_argument("--dry-run", action="store_true",
@@ -262,9 +270,15 @@ def main(argv=None) -> int:
 
             bin_ranges = fit_bin_ranges_from_table(pd.read_parquet(args.pairs))
             atom_pairs = tuple(bin_ranges)
+            # splits.parquet covers only the reactivity-joined subset (186
+            # structures), so filtering the full annotation through it left 10.
+            # Without --splits every annotated structure is used and a
+            # deterministic fraction is held out by source id.
             train_examples, report = load_structures(
                 args.chains, args.pairs, args.splits, fold=args.fold,
-                part="train", max_len=args.max_len, atom_pairs=atom_pairs,
+                part="train" if args.splits else None,
+                max_len=args.max_len, atom_pairs=atom_pairs,
+                holdout=args.holdout if not args.splits else 0.0,
             )
             if ctx["rank"] == 0:
                 check = report.get("index_check", {})
@@ -365,6 +379,7 @@ def main(argv=None) -> int:
                     logged = train_step(
                         model, heads, batch, optimizer, arm=arm,
                         precision=args.precision, device=device,
+                        forward_mode=args.forward,
                     )
                     state.step += 1
                     state.samples_seen += 1

@@ -17,7 +17,7 @@ from rnareact.train.step import (
     train_step,
 )
 
-C_Z, LENGTH, RECYCLES = 128, 12, 3
+C_Z, C_M, LENGTH, RECYCLES = 128, 256, 12, 3
 RANGES = {"P-P": (8.0, 24.0), "O3'-C2'": (2.0, 12.0),
           "C2'-O3'": (2.0, 12.0), "O3'-OP2": (2.0, 16.0)}
 
@@ -29,24 +29,41 @@ class StubE2Eformer(nn.Module):
         super().__init__()
         self.proj = nn.Linear(C_Z, C_Z)
 
-    def forward(self, m=None, z=None, **kwargs):
+    def forward(self, m=None, z=None, msa_mask=None, pair_mask=None, **kwargs):
         return m, self.proj(z), z.mean(dim=2)
+
+
+class StubEmbedder(nn.Module):
+    """Mimics MSAEmbedder.forward(tokens, rna_fm_tokens, is_BKL).
+
+    Returns (msa_fea [B, depth, L, C_M], pair_fea [B, L, L, C_Z]), which is the
+    contract trunk_forward and the conditioner both rely on.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(5, C_Z)
+        self.to_msa = nn.Linear(C_Z, C_M)
+
+    def forward(self, tokens, rna_fm_tokens=None, is_BKL=True, **kwargs):
+        single = self.embed(tokens[:, 0] if tokens.dim() == 3 else tokens)
+        pair = single.unsqueeze(2) + single.unsqueeze(1)
+        msa = self.to_msa(single).unsqueeze(1)
+        return msa, pair
 
 
 class StubRhoFold(nn.Module):
     def __init__(self, recycles=RECYCLES):
         super().__init__()
+        self.msa_embedder = StubEmbedder()
         self.e2eformer = StubE2Eformer()
-        self.embed = nn.Embedding(5, C_Z)
         self.recycles = recycles
 
     def forward(self, tokens, fm_tokens=None, seq=None, **kwargs):
-        length = tokens.shape[-1]
-        single = self.embed(tokens[:, 0] if tokens.dim() == 3 else tokens)
-        z = single.unsqueeze(2) + single.unsqueeze(1)
+        msa, z = self.msa_embedder.forward(tokens=tokens, rna_fm_tokens=fm_tokens)
         outputs = []
         for _ in range(self.recycles):
-            _, z, _ = self.e2eformer(m=single.unsqueeze(1), z=z)
+            _, z, _ = self.e2eformer(m=msa, z=z)
             outputs.append({"cords": z.mean()})
         return outputs
 
@@ -150,7 +167,6 @@ class TestFindE2Eformer:
         from rnareact.model.conditioning import ReactivityConditionedRhoFold
 
         bare = StubRhoFold()
-        bare.msa_embedder = nn.Identity()  # the wrapper requires this attribute
         wrapped = ReactivityConditionedRhoFold(bare)
         assert find_e2eformer(wrapped) is bare.e2eformer
 
@@ -205,7 +221,8 @@ class TestTrainStep:
         first = last = None
         for step in range(30):
             logged = train_step(model, heads, batch, opt,
-                                arm={"reactivity": False}, precision="fp32")
+                                arm={"reactivity": False}, precision="fp32",
+                                forward_mode="full")
             if step == 0:
                 first = logged["total"]
             last = logged["total"]
@@ -219,7 +236,6 @@ class TestTrainStep:
         from rnareact.model.conditioning import ReactivityConditionedRhoFold
 
         bare = StubRhoFold()
-        bare.msa_embedder = nn.Identity()
         model = ReactivityConditionedRhoFold(bare, require_reactivity=True)
         heads = make_heads()
         batch = make_batch()
@@ -228,5 +244,66 @@ class TestTrainStep:
              if p.requires_grad], lr=1e-3,
         )
         logged = train_step(model, heads, batch, opt,
-                            arm={"reactivity": "learned"}, precision="fp32")
+                            arm={"reactivity": "learned"}, precision="fp32",
+                            forward_mode="full")
         assert logged["total"] >= 0 and logged["recycles"] == RECYCLES
+
+
+class TestTrunkForward:
+    """The trunk path is the default: the auxiliary losses depend only on
+    pair_fea, and a full forward exhausted 40 GB at L = 128, batch 1."""
+
+    def test_returns_the_pair_representation(self):
+        from rnareact.train.step import trunk_forward
+
+        model = StubRhoFold()
+        pair = trunk_forward(model, make_batch())
+        assert pair.shape == (1, LENGTH, LENGTH, C_Z)
+
+    def test_skips_the_recycles(self):
+        """One pass, not ten: that is where the memory went."""
+        model = StubRhoFold(recycles=10)
+        calls = []
+        handle = model.e2eformer.register_forward_hook(
+            lambda m, i, o: calls.append(1)
+        )
+        from rnareact.train.step import trunk_forward
+
+        trunk_forward(model, make_batch())
+        handle.remove()
+        assert len(calls) == 1
+
+    def test_conditioning_still_applies(self):
+        """The conditioner wraps msa_embedder, which the trunk path calls."""
+        from rnareact.model.conditioning import ReactivityConditionedRhoFold
+        from rnareact.train.step import trunk_forward
+
+        bare = StubRhoFold()
+        wrapped = ReactivityConditionedRhoFold(bare, require_reactivity=True)
+        batch = make_batch()
+        wrapped.set_reactivity(reactivity=batch["reactivity"])
+        with torch.no_grad():
+            wrapped.encoder.pair_out.weight.normal_(std=0.5)
+        conditioned = trunk_forward(bare, batch)
+        wrapped.set_reactivity(reactivity=torch.zeros_like(batch["reactivity"]))
+        flat = trunk_forward(bare, batch)
+        assert not torch.allclose(conditioned, flat, atol=1e-5)
+
+    def test_trunk_step_trains(self):
+        torch.manual_seed(0)
+        model, heads = StubRhoFold(), make_heads()
+        batch = make_batch()
+        opt = torch.optim.Adam(
+            [p for p in list(model.parameters()) + list(heads.parameters())
+             if p.requires_grad], lr=1e-2,
+        )
+        first = last = None
+        for step in range(30):
+            logged = train_step(model, heads, batch, opt,
+                                arm={"reactivity": False}, precision="fp32",
+                                forward_mode="trunk")
+            if step == 0:
+                first = logged["total"]
+            last = logged["total"]
+        assert logged["recycles"] == 1
+        assert last < first * 0.8, f"did not learn: {first:.3f} -> {last:.3f}"

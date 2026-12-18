@@ -185,6 +185,7 @@ def load_structures(
     max_len: int = 256,
     atom_pairs: tuple[str, ...] = TABLE_ATOM_PAIRS,
     verify: bool = True,
+    holdout: float = 0.0,
 ) -> tuple[list[StructureExample], dict]:
     """Build per-structure examples. Returns (examples, report)."""
     import pandas as pd
@@ -212,6 +213,20 @@ def load_structures(
 
     keep_sources: set[str] | None = None
     weights: dict[str, float] = {}
+    if holdout > 0.0:
+        # Deterministic holdout by a hash of the source id, so the same
+        # structures are held out on every run and on every rank without a
+        # splits table. This is NOT a structural split: it controls nothing for
+        # homology, and the paper must not report it as a held-out test set.
+        import hashlib
+
+        def held_out(source: str) -> bool:
+            digest = hashlib.sha256(source.encode()).hexdigest()
+            return (int(digest[:8], 16) % 10_000) / 10_000 < holdout
+
+        keep_sources = {s for s in pooled if not held_out(s)}
+        report["holdout_fraction"] = holdout
+        report["holdout_sources"] = len(pooled) - len(keep_sources)
     if splits_path is not None:
         splits = pd.read_parquet(splits_path)
         selected = splits[splits["fold"] == fold] if "fold" in splits else splits
