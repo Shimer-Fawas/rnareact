@@ -37,7 +37,8 @@ PAIR_COLUMNS = [
 ]
 
 
-def write_tables(tmp_path, *, structures=4, length=20, shift_indices=False):
+def write_tables(tmp_path, *, structures=4, length=20, shift_indices=False,
+                 scramble_chain_order=False):
     """Synthetic tables with the production schema, including a two-chain entry."""
     rng = np.random.default_rng(0)
     chain_rows, pair_rows, split_rows = [], [], []
@@ -58,13 +59,27 @@ def write_tables(tmp_path, *, structures=4, length=20, shift_indices=False):
             })
         pooled = "".join(seq for _, seq in parts)
 
+        def locate_in_chains(pooled_index):
+            """(chain, author resseq) for a pooled index, numbering each chain
+            from 1 -- which is how join_benchmark.sequences writes resseq."""
+            cursor = 0
+            for chain, seq in parts:
+                if pooled_index < cursor + len(seq):
+                    return chain, pooled_index - cursor + 1
+                cursor += len(seq)
+            raise AssertionError("index past the end of the structure")
+
         for i, j in ((0, len(pooled) - 1), (2, len(pooled) - 3), (4, 11)):
-            offset = 3 if shift_indices else 0
+            i_chain, i_resseq = locate_in_chains(i)
+            j_chain, j_resseq = locate_in_chains(j)
+            if shift_indices:
+                i_resseq += 3   # the tables disagree about numbering
+                j_resseq += 3
             pair_rows.append({
-                "source": source, "i_chain": "A", "j_chain": parts[-1][0],
-                "inter_chain": len(parts) > 1,
-                "i_index": i + offset, "j_index": j + offset,
-                "i_resseq": i + 1, "j_resseq": j + 1,
+                "source": source, "i_chain": i_chain, "j_chain": j_chain,
+                "inter_chain": i_chain != j_chain,
+                "i_index": i, "j_index": j,
+                "i_resseq": i_resseq, "j_resseq": j_resseq,
                 "i_base": pooled[i], "j_base": pooled[j],
                 "i_original": pooled[i], "j_original": pooled[j],
                 "lw": "cWW" if (i + j) % 2 else "tWH",
@@ -108,12 +123,31 @@ class TestLoader:
                                     paths["splits"], max_len=64)
         assert report["index_check"]["agreement"] == 1.0
 
-    def test_a_shifted_index_is_refused(self, tmp_path):
+    def test_disagreeing_residue_numbers_are_refused(self, tmp_path):
         """A constant offset still trains and produces a wrong model."""
         paths = write_tables(tmp_path, shift_indices=True)
-        with pytest.raises(IntegrityError, match="agree with the pooled sequence"):
+        with pytest.raises(IntegrityError, match="match the pair table's bases"):
             load_structures(paths["chain_sequences"], paths["pairs_curated"],
                             paths["splits"], max_len=64)
+
+    def test_pooled_order_no_longer_matters(self, tmp_path):
+        """Residues are located by (chain, resseq), so the loader does not need
+        to reproduce merge_chains' concatenation order -- the assumption that
+        agreed only 91.8% of the time on the real tables."""
+        paths = write_tables(tmp_path, structures=2, length=20)
+        frame = pd.read_parquet(paths["chain_sequences"])
+        # Reverse the chain rows within each structure.
+        pieces = [frame[frame["source"] == src].iloc[::-1]
+                  for src in frame["source"].unique()]
+        pd.concat(pieces, ignore_index=True).to_parquet(
+            paths["chain_sequences"], index=False
+        )
+        examples, report = load_structures(
+            paths["chain_sequences"], paths["pairs_curated"], paths["splits"],
+            max_len=64,
+        )
+        assert report["index_check"]["agreement"] == 1.0
+        assert report["pairs_placed"] > 0 and report["pairs_unplaced"] == 0
 
     def test_examples_carry_targets_and_masks(self, tmp_path):
         paths = write_tables(tmp_path)
@@ -140,9 +174,9 @@ class TestLoader:
 
     def test_missing_columns_name_themselves(self, tmp_path):
         paths = write_tables(tmp_path)
-        frame = pd.read_parquet(paths["pairs_curated"]).drop(columns=["i_index"])
+        frame = pd.read_parquet(paths["pairs_curated"]).drop(columns=["i_resseq"])
         frame.to_parquet(paths["pairs_curated"], index=False)
-        with pytest.raises(IntegrityError, match="i_index"):
+        with pytest.raises(IntegrityError, match="i_resseq"):
             load_structures(paths["chain_sequences"], paths["pairs_curated"],
                             paths["splits"])
 

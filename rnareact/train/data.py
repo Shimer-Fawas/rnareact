@@ -18,11 +18,16 @@ Two properties of the pair table drive the design.
 
 First, i_index and j_index are indices into the POOLED structure -- merge_chains
 concatenates every chain before pairs are detected, so inter-chain pairs can be
-found. Examples are therefore per structure, not per chain, and the pooled
-sequence is the chains concatenated in the order chain_sequences lists them.
-That order is load order, which is the same order merge_chains used, but
-assuming it silently shifts every target, so load_structures verifies
-pooled_sequence[i_index] == i_base and refuses when it does not hold.
+found. Reproducing that concatenation order from chain_sequences row order
+turned out to agree only 91.8% of the time on the real tables: most structures
+match and a subset of multi-chain ones is shifted, so every target in those was
+attached to the wrong residue while training proceeded normally.
+
+i_index is therefore ignored. Residues are located by (chain, author residue
+number) instead -- the pair table carries i_chain/i_resseq and the chains table
+carries each chain's resseq list, so the position is fully determined without
+needing merge_chains' order. The pooled layout becomes this module's own choice
+(chains in chain_sequences row order), and i_base still verifies it.
 
 Second, there is no C2p_O3p column: pair_atom_distances writes the distance once
 per ordered pair, and C2'-O3' at (i, j) is O3'-C2' at (j, i). The atom pairs
@@ -49,23 +54,68 @@ class IntegrityError(RuntimeError):
     """Raised when the tables disagree, rather than training on shifted targets."""
 
 
+def _chain_offsets(value, length: int, offset: int) -> dict[int, int]:
+    """Author residue number -> pooled index, for one chain at a given offset."""
+    text = "" if value is None else str(value).strip()
+    numbers: list[int] = []
+    if text:
+        for token in text.replace(";", ",").replace(" ", ",").split(","):
+            digits = "".join(ch for ch in token.strip() if ch.isdigit() or ch == "-")
+            if digits not in ("", "-"):
+                numbers.append(int(digits))
+    if len(numbers) != length:
+        numbers = list(range(1, length + 1))
+    mapping: dict[int, int] = {}
+    for local, number in enumerate(numbers):
+        # Insertion codes collapse onto the same number; first occurrence wins.
+        mapping.setdefault(number, offset + local)
+    return mapping
+
+
 def pooled_sequences(chains_frame) -> dict[str, dict]:
-    """{source: {sequence, chain_order}} with chains concatenated in row order."""
+    """{source: {sequence, chains, index_of}}.
+
+    index_of maps (chain, author residue number) -> position in the pooled
+    sequence this module builds, so pair rows are placed by chain and residue
+    number rather than by the pair table's i_index.
+    """
     pooled: dict[str, dict] = {}
     for row in chains_frame.itertuples(index=False):
         source = str(row.source)
-        entry = pooled.setdefault(source, {"sequence": "", "chains": []})
-        entry["chains"].append((str(row.chain), len(str(row.sequence))))
-        entry["sequence"] += str(row.sequence)
+        sequence = str(row.sequence)
+        entry = pooled.setdefault(
+            source, {"sequence": "", "chains": [], "index_of": {}}
+        )
+        offset = len(entry["sequence"])
+        chain = str(row.chain)
+        for number, index in _chain_offsets(
+            getattr(row, "resseq", ""), len(sequence), offset
+        ).items():
+            entry["index_of"][(chain, number)] = index
+        entry["chains"].append((chain, len(sequence)))
+        entry["sequence"] += sequence
     return pooled
 
 
-def verify_indices(pooled: dict[str, dict], pairs_frame, *, sample: int = 5000) -> dict:
-    """Check pooled_sequence[i_index] == i_base on a sample of pair rows.
+def locate(entry: dict, chain, resseq) -> int | None:
+    """Pooled index for a pair-table residue, or None when it is not present."""
+    try:
+        number = int(resseq)
+    except (TypeError, ValueError):
+        return None
+    index = entry["index_of"].get((str(chain), number))
+    if index is None and len(entry["chains"]) == 1:
+        # Single-chain structures sometimes carry a blank chain id in one table.
+        only = entry["chains"][0][0]
+        index = entry["index_of"].get((only, number))
+    return index
 
-    A mismatch means the chain concatenation order differs from the order
-    merge_chains used, which shifts every target by a constant and still
-    trains. Returns counts; raises when agreement is below 99%.
+
+def verify_indices(pooled: dict[str, dict], pairs_frame, *, sample: int = 5000) -> dict:
+    """Check that each located residue's base matches the pair table's i_base.
+
+    Returns counts; raises when agreement is below 99%. This is the check that
+    caught the 91.8% disagreement produced by trusting i_index.
     """
     frame = pairs_frame
     if len(frame) > sample:
@@ -79,25 +129,29 @@ def verify_indices(pooled: dict[str, dict], pairs_frame, *, sample: int = 5000) 
             missing += 1
             continue
         sequence = entry["sequence"]
-        for index, base in ((int(row.i_index), str(row.i_base)),
-                            (int(row.j_index), str(row.j_base))):
+        for chain, resseq, base in (
+            (getattr(row, "i_chain", ""), row.i_resseq, str(row.i_base)),
+            (getattr(row, "j_chain", ""), row.j_resseq, str(row.j_base)),
+        ):
             checked += 1
-            if 0 <= index < len(sequence) and sequence[index] == base:
+            index = locate(entry, chain, resseq)
+            if index is not None and 0 <= index < len(sequence) and sequence[index] == base:
                 agreed += 1
             elif len(examples) < 5:
-                found = sequence[index] if 0 <= index < len(sequence) else "<out of range>"
+                found = (sequence[index] if index is not None
+                         and 0 <= index < len(sequence) else "<not located>")
                 examples.append(
-                    f"{row.source} index {index}: table says {base!r}, "
-                    f"pooled sequence has {found!r}"
+                    f"{row.source} chain {chain} resseq {resseq}: table says "
+                    f"{base!r}, pooled sequence has {found!r}"
                 )
 
     rate = agreed / checked if checked else 0.0
     if checked and rate < 0.99:
         raise IntegrityError(
-            f"pair indices agree with the pooled sequence only {rate:.1%} of the "
-            f"time ({agreed}/{checked}). The chain concatenation order probably "
-            f"differs from the one merge_chains used, which shifts every target. "
-            f"Examples: {examples}"
+            f"residues located by (chain, resseq) match the pair table's bases "
+            f"only {rate:.1%} of the time ({agreed}/{checked}). The two tables "
+            f"disagree about residue numbering, so targets would attach to the "
+            f"wrong residues. Examples: {examples}"
         )
     return {"checked": checked, "agreed": agreed, "agreement": rate,
             "sources_missing_from_chains": missing}
@@ -140,7 +194,9 @@ def load_structures(
 
     for name, frame, needed in (
         ("chain_sequences", chains_frame, ("source", "chain", "sequence")),
-        ("pairs", pairs_frame, ("source", "i_index", "j_index", "i_base", "j_base", "lw")),
+        ("pairs", pairs_frame,
+         ("source", "i_chain", "j_chain", "i_resseq", "j_resseq",
+          "i_base", "j_base", "lw")),
     ):
         missing = [c for c in needed if c not in frame.columns]
         if missing:
@@ -168,7 +224,8 @@ def load_structures(
         report["split_sources"] = len(keep_sources)
 
     by_source: dict[str, list[dict]] = defaultdict(list)
-    columns = ["i_index", "j_index", "i_base", "j_base", "lw"] + [
+    columns = ["i_chain", "j_chain", "i_resseq", "j_resseq",
+               "i_base", "j_base", "lw"] + [
         c for c in atom_pairs if c in pairs_frame.columns
     ]
     for row in pairs_frame[["source", *columns]].itertuples(index=False):
@@ -179,6 +236,7 @@ def load_structures(
     lw_index = {name: i for i, name in enumerate(LW_CLASSES)}
     examples: list[StructureExample] = []
     skipped = {"no_sequence": 0, "too_long": 0, "not_in_split": 0, "no_pairs": 0}
+    total_placed = total_unplaced = 0
 
     for source, entry in pooled.items():
         if keep_sources is not None and source not in keep_sources:
@@ -202,10 +260,15 @@ def load_structures(
         lw_labels = np.zeros((length, length), dtype=np.int64)
         lw_mask = np.zeros((length, length), dtype=bool)
 
+        placed = unplaced = 0
         for row in rows:
-            i, j = int(row["i_index"]), int(row["j_index"])
-            if not (0 <= i < length and 0 <= j < length) or i == j:
+            i = locate(entry, row.get("i_chain", ""), row.get("i_resseq"))
+            j = locate(entry, row.get("j_chain", ""), row.get("j_resseq"))
+            if i is None or j is None or not (0 <= i < length and 0 <= j < length) \
+                    or i == j:
+                unplaced += 1
                 continue
+            placed += 1
             label = str(row.get("lw") or "").strip()
             if label and label.upper() != "XXX":
                 cls = lw_index.get(label)
@@ -222,6 +285,8 @@ def load_structures(
                 distances[atom_pair][i, j] = distances[atom_pair][j, i] = value
                 masks[atom_pair][i, j] = masks[atom_pair][j, i] = True
 
+        total_placed += placed
+        total_unplaced += unplaced
         examples.append(StructureExample(
             source=source, chain="|".join(c for c, _ in entry["chains"]),
             tokens=tokenize(sequence), distances=distances, distance_mask=masks,
@@ -231,6 +296,8 @@ def load_structures(
 
     report["examples"] = len(examples)
     report["skipped"] = skipped
+    report["pairs_placed"] = total_placed
+    report["pairs_unplaced"] = total_unplaced
     report["residues"] = int(sum(e.length for e in examples))
     return examples, report
 

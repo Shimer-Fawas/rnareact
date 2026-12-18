@@ -270,7 +270,9 @@ def main(argv=None) -> int:
                 check = report.get("index_check", {})
                 print(f"[data] {report['examples']} structures, "
                       f"{report['residues']:,} residues, "
-                      f"index agreement {check.get('agreement', float('nan')):.1%}, "
+                      f"base agreement {check.get('agreement', float('nan')):.1%}, "
+                      f"pairs placed {report.get('pairs_placed', 0):,} / "
+                      f"unplaced {report.get('pairs_unplaced', 0):,}, "
                       f"skipped {report['skipped']}", flush=True)
             if not train_examples:
                 raise RuntimeError(
