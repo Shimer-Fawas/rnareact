@@ -1,0 +1,180 @@
+"""Entry-point tests: assembly order, refusals, and that the instance always
+gets stopped. CPU only, stubs in place of the real networks."""
+
+import json
+
+import pytest
+
+torch = pytest.importorskip("torch")
+import torch.nn as nn
+
+from rnareact.train import entry
+from rnareact.train.entry import build_model, parse_args
+
+RANGES = {"P-P": (8.0, 24.0), "O3'-C2'": (2.0, 12.0),
+          "C2'-O3'": (2.0, 12.0), "O3'-OP2": (2.0, 16.0)}
+
+
+class StubEmbedder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.rna_fm = nn.Linear(1, 1)
+        self.rna_fm_dim = 640
+        self.rna_fm_reduction = nn.Linear(640 + 256, 256)
+
+
+class StubRhoFold(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.msa_embedder = StubEmbedder()
+        self.body = nn.Linear(8, 8)
+
+
+class StubRinalmo(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = nn.Parameter(torch.zeros(1280))
+
+    def forward(self, tokens, need_attn_weights=False):
+        return {"representation": torch.zeros(1, 5, 1280)}
+
+
+def loader(ckpt):
+    return StubRinalmo(), {"embed_dim": 1280, "use_flash_attn": False}
+
+
+class TestArgs:
+    def test_stop_when_done_is_the_default(self):
+        """Four A100s left running overnight cost more than the run."""
+        assert parse_args(["--arm", "a_baseline"]).no_stop_when_done is False
+
+    def test_opt_out_is_explicit(self):
+        assert parse_args(["--arm", "a_baseline", "--no-stop-when-done"]).no_stop_when_done
+
+    def test_defaults(self):
+        args = parse_args(["--arm", "d_learned"])
+        assert args.precision == "bf16" and args.batch_size == 1 and args.fold == 0
+
+
+class TestAssembly:
+    def test_baseline_has_no_swap_and_no_conditioner(self):
+        model, heads, meta = build_model(
+            "a_baseline", rhofold_factory=StubRhoFold, bin_ranges=RANGES
+        )
+        assert "language_model_swap" not in meta
+        assert not hasattr(model, "encoder")
+        assert set(heads) == {"distance", "lw"}
+
+    def test_rinalmo_arms_report_the_confound(self):
+        """d_learned vs a_baseline measures the swap and the conditioning
+        together; e_rinalmo_only is what separates them."""
+        for arm in ("d_learned", "e_rinalmo_only"):
+            _, _, meta = build_model(
+                arm, rhofold_factory=StubRhoFold, rinalmo_loader=loader,
+                bin_ranges=RANGES,
+            )
+            swap = meta["language_model_swap"]
+            assert swap["confounded_with_pretrained"] is True
+            assert "msa_embedder.rna_fm_reduction" in swap["reinitialised"]
+
+    def test_learned_arm_wraps_and_trains_only_the_encoder(self):
+        model, _, meta = build_model(
+            "d_learned", rhofold_factory=StubRhoFold, rinalmo_loader=loader,
+            bin_ranges=RANGES,
+        )
+        assert hasattr(model, "encoder")
+        assert meta["conditioning"].startswith("learned")
+        names = [n for n, p in model.named_parameters() if p.requires_grad]
+        assert names and all(n.startswith("encoder.") for n in names)
+
+    def test_rinalmo_arm_without_a_loader_raises(self):
+        with pytest.raises(ValueError, match="needs RiNALMo"):
+            build_model("d_learned", rhofold_factory=StubRhoFold, bin_ranges=RANGES)
+
+    def test_unknown_arm_fails_before_anything_expensive(self):
+        with pytest.raises(ValueError, match="unknown arm"):
+            build_model("typo", rhofold_factory=StubRhoFold)
+
+    def test_weights_load_while_the_names_still_match(self, tmp_path):
+        """Step 2 before steps 3 and 4. Loading after the wrap matches nothing."""
+        reference = StubRhoFold()
+        with torch.no_grad():
+            reference.body.weight.fill_(0.5)
+        ckpt = tmp_path / "rhofold.pt"
+        torch.save({"model": reference.state_dict()}, ckpt)
+
+        model, _, _ = build_model(
+            "a_baseline", rhofold_factory=StubRhoFold, rhofold_ckpt=ckpt,
+            bin_ranges=RANGES,
+        )
+        assert torch.allclose(model.body.weight, reference.body.weight)
+
+    def test_a_partially_loading_checkpoint_is_refused(self, tmp_path):
+        """strict=False plus a mismatched checkpoint trains a random network."""
+        ckpt = tmp_path / "wrong.pt"
+        torch.save({"model": {"body.weight": torch.zeros(8, 8)}}, ckpt)
+        with pytest.raises(RuntimeError, match="refusing to train"):
+            build_model("a_baseline", rhofold_factory=StubRhoFold,
+                        rhofold_ckpt=ckpt, bin_ranges=RANGES)
+
+    def test_wrapped_model_renames_the_embedder(self, tmp_path):
+        """Why the order is enforced: after wrapping, the checkpoint's keys are
+        gone, so a load at that point would silently match nothing."""
+        model, _, _ = build_model(
+            "d_learned", rhofold_factory=StubRhoFold, rinalmo_loader=loader,
+            bin_ranges=RANGES,
+        )
+        keys = set(model.state_dict())
+        assert not any(k.startswith("msa_embedder.") for k in keys)
+        assert any(k.startswith("rhofold.msa_embedder.embedder.") for k in keys)
+
+
+class TestMainAlwaysStops:
+    def _patch_stop(self, monkeypatch):
+        calls = []
+
+        def fake_stop(enabled, **kwargs):
+            calls.append({"enabled": enabled, **kwargs})
+            return {"stopped": bool(enabled), "why": "test"}
+
+        monkeypatch.setattr(entry, "stop_when_done", fake_stop)
+        # The real factories import rhofold, which is only present on the GPU box.
+        monkeypatch.setattr(entry, "real_factories",
+                            lambda args: (StubRhoFold, loader))
+        return calls
+
+    def test_dry_run_stops_the_instance(self, monkeypatch, tmp_path):
+        calls = self._patch_stop(monkeypatch)
+        code = entry.main(["--arm", "a_baseline", "--dry-run", "--out", str(tmp_path)])
+        assert code == 0
+        assert len(calls) == 1 and calls[0]["enabled"] is True
+
+    def test_a_crash_still_stops_the_instance(self, monkeypatch, tmp_path):
+        """The expensive case: a run dies at 2am and leaves four A100s up."""
+        calls = self._patch_stop(monkeypatch)
+        monkeypatch.setattr(
+            entry, "build_model",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("CUDA OOM")),
+        )
+        with pytest.raises(RuntimeError, match="CUDA OOM"):
+            entry.main(["--arm", "a_baseline", "--dry-run", "--out", str(tmp_path)])
+        assert len(calls) == 1 and calls[0]["enabled"] is True
+
+    def test_a_bad_arm_still_stops_the_instance(self, monkeypatch, tmp_path):
+        calls = self._patch_stop(monkeypatch)
+        with pytest.raises(ValueError, match="unknown arm"):
+            entry.main(["--arm", "nope", "--dry-run", "--out", str(tmp_path)])
+        assert len(calls) == 1
+
+    def test_opt_out_is_passed_through(self, monkeypatch, tmp_path):
+        calls = self._patch_stop(monkeypatch)
+        entry.main(["--arm", "a_baseline", "--dry-run", "--no-stop-when-done",
+                    "--out", str(tmp_path)])
+        assert calls[0]["enabled"] is False
+
+    def test_run_metadata_is_written(self, monkeypatch, tmp_path):
+        self._patch_stop(monkeypatch)
+        entry.main(["--arm", "a_baseline", "--dry-run", "--out", str(tmp_path)])
+        run = tmp_path / "a_baseline_fold0_seed0" / "run.json"
+        assert run.exists()
+        assert json.loads(run.read_text())["arm"] == "a_baseline"

@@ -1,0 +1,259 @@
+"""Training entry point. Importable so the assembly order can be tested on CPU.
+
+Assembly order is load-and-swap-then-wrap, and it is enforced rather than left
+to convention:
+
+  1. build bare RhoFold+          (parameter names: msa_embedder.*)
+  2. load the pretrained weights  -- must happen while the names still match
+  3. swap RiNALMo for RNA-FM      (reinitialises msa_embedder.rna_fm_reduction)
+  4. attach reactivity conditioning (renames to rhofold.msa_embedder.embedder.*)
+  5. freeze, then wrap in DDP
+
+Loading at step 4 instead of step 2 silently matches nothing and trains a
+randomly initialised network, so build_model refuses to proceed if the
+checkpoint is handed to it after wrapping.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .loop import (
+    PreemptionGuard,
+    TrainState,
+    arm_config,
+    latest_checkpoint,
+    load_checkpoint,
+    save_checkpoint,
+    write_run_metadata,
+)
+from .shutdown import stop_when_done
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Fine-tune RhoFold+ with auxiliary geometric heads."
+    )
+    parser.add_argument("--arm", required=True,
+                        help="a_baseline | b_2d_prior | c_tabulated | d_learned | e_rinalmo_only")
+    parser.add_argument("--chains", type=Path, help="chains parquet")
+    parser.add_argument("--pairs", type=Path, help="pair annotation parquet")
+    parser.add_argument("--splits", type=Path, help="splits parquet")
+    parser.add_argument("--fold", type=int, default=0)
+    parser.add_argument("--out", type=Path, default=Path("runs"))
+    parser.add_argument("--rhofold-ckpt", type=Path,
+                        default=Path("pretrained/RhoFold_pretrained.pt"))
+    parser.add_argument("--rinalmo-ckpt", type=Path,
+                        default=Path("pretrained/rinalmo_giga_pretrained.pt"))
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--batch-size", type=int, default=1,
+                        help="structures per GPU; RhoFold recycles 10x, so 1 is usual")
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--max-len", type=int, default=256,
+                        help="longer chains are skipped; the pair track is O(L^2)")
+    parser.add_argument("--checkpoint-every", type=int, default=200)
+    parser.add_argument("--resume", action="store_true",
+                        help="continue from the newest checkpoint in --out")
+    parser.add_argument("--precision", default="bf16", choices=("bf16", "fp32"))
+    parser.add_argument("--no-stop-when-done", action="store_true",
+                        help="leave the GCE instance running after the run")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="assemble everything, run no steps, then exit")
+    return parser.parse_args(argv)
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def distributed_context() -> dict:
+    """Read torchrun's environment. Returns rank 0 of 1 when run directly."""
+    return {
+        "rank": int(os.environ.get("RANK", 0)),
+        "local_rank": int(os.environ.get("LOCAL_RANK", 0)),
+        "world_size": int(os.environ.get("WORLD_SIZE", 1)),
+        "distributed": int(os.environ.get("WORLD_SIZE", 1)) > 1,
+    }
+
+
+def build_model(
+    arm_name: str,
+    *,
+    rhofold_factory,
+    rhofold_ckpt=None,
+    rinalmo_loader=None,
+    rinalmo_ckpt=None,
+    bin_ranges=None,
+    device: str = "cpu",
+):
+    """Assemble the model for one arm. Returns (model, heads, metadata).
+
+    rhofold_factory() returns a bare RhoFold; rinalmo_loader(ckpt) returns
+    (model, info). Both are injected so this is testable without weights.
+    """
+    from ..model.conditioning import ReactivityConditionedRhoFold, freeze_except
+    from ..model.heads import ATOM_PAIRS, AuxDistHead, LWTypeHead
+    from ..model.language_model import swap_language_model
+
+    arm = arm_config(arm_name)
+    metadata: dict = {"arm": arm_name, **arm}
+
+    # 1 + 2. Bare model, then weights, while msa_embedder.* still matches.
+    model = rhofold_factory()
+    if rhofold_ckpt is not None:
+        payload = torch.load(rhofold_ckpt, map_location="cpu", weights_only=False)
+        state = payload.get("model", payload)
+        result = model.load_state_dict(state, strict=False)
+        missing = [k for k in result.missing_keys
+                   if not k.startswith("msa_embedder.rna_fm.")]
+        if missing:
+            raise RuntimeError(
+                f"RhoFold+ checkpoint is missing {len(missing)} keys "
+                f"(e.g. {missing[:3]}); refusing to train a partially loaded model"
+            )
+        metadata["rhofold_unexpected_keys"] = list(result.unexpected_keys)[:10]
+
+    # 3. Language-model swap, which reinitialises rna_fm_reduction.
+    if arm["rinalmo"]:
+        if rinalmo_loader is None:
+            raise ValueError(f"arm {arm_name} needs RiNALMo but no loader was given")
+        rinalmo, info = rinalmo_loader(rinalmo_ckpt)
+        report = swap_language_model(model, rinalmo, variant="giga", freeze=True)
+        metadata["rinalmo"] = info
+        metadata["language_model_swap"] = {
+            "reinitialised": list(report.reinitialised),
+            "confounded_with_pretrained": report.confounded_with_pretrained(),
+            "frozen_params": report.frozen_params,
+        }
+
+    # 4. Reactivity conditioning, which renames the embedder's parameters.
+    if arm["reactivity"] == "learned":
+        model = ReactivityConditionedRhoFold(model, require_reactivity=True)
+        metadata["conditioning"] = "learned, zero-initialised"
+
+    # 5. Heads, then freezing.
+    heads = torch.nn.ModuleDict()
+    if arm["aux_heads"]:
+        heads["distance"] = AuxDistHead(c_in=128, bin_ranges=bin_ranges)
+        heads["lw"] = LWTypeHead(c_in=128)
+        metadata["atom_pairs"] = list(ATOM_PAIRS)
+        metadata["bin_ranges"] = bin_ranges
+
+    trainable = ("encoder.",) if arm["reactivity"] == "learned" else ()
+    if trainable:
+        metadata["frozen"] = freeze_except(model, trainable)
+
+    model.to(device)
+    heads.to(device)
+    metadata["trainable_params"] = sum(
+        p.numel() for p in list(model.parameters()) + list(heads.parameters())
+        if p.requires_grad
+    )
+    return model, heads, metadata
+
+
+def real_factories(args):
+    """Build the factories that produce the real RhoFold+ and RiNALMo."""
+    def rhofold_factory():
+        try:
+            from rhofold.config import rhofold_config
+            from rhofold.rhofold import RhoFold
+        except ImportError as exc:  # clearer than a bare ModuleNotFoundError
+            raise RuntimeError(
+                "RhoFold+ is not importable. Clone it and install in place:\n"
+                "  git clone --depth 1 https://github.com/ml4bio/RhoFold.git "
+                "third_party/RhoFold\n"
+                "  pip install -e third_party/RhoFold"
+            ) from exc
+        return RhoFold(rhofold_config)
+
+    def rinalmo_loader(ckpt):
+        from ..model.language_model import load_rinalmo
+        return load_rinalmo(str(ckpt) if ckpt else None, variant="giga")
+
+    return rhofold_factory, rinalmo_loader
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    ctx = distributed_context()
+    set_seed(args.seed + ctx["rank"])
+
+    run_dir = Path(args.out) / f"{args.arm}_fold{args.fold}_seed{args.seed}"
+    outcome = {"status": "not started"}
+
+    try:
+        arm = arm_config(args.arm)  # fail fast on a typo, before anything expensive
+        if ctx["rank"] == 0:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            write_run_metadata(run_dir, {
+                "arm": args.arm, **arm,
+                "argv": vars(args), "world_size": ctx["world_size"],
+                "started_at": time.time(),
+            })
+            print(f"[train] arm={args.arm} fold={args.fold} seed={args.seed} "
+                  f"world_size={ctx['world_size']} out={run_dir}", flush=True)
+
+        device = f"cuda:{ctx['local_rank']}" if torch.cuda.is_available() else "cpu"
+        rhofold_factory, rinalmo_loader = real_factories(args)
+
+        # Assemble the real model. This is the expensive validation: it loads
+        # both checkpoints, performs the language-model swap and the
+        # conditioning wrap in the enforced order, and reports what each step
+        # reinitialised.
+        model, heads, metadata = build_model(
+            args.arm,
+            rhofold_factory=rhofold_factory,
+            rhofold_ckpt=args.rhofold_ckpt if args.rhofold_ckpt.exists() else None,
+            rinalmo_loader=rinalmo_loader,
+            rinalmo_ckpt=args.rinalmo_ckpt if args.rinalmo_ckpt.exists() else None,
+            device=device,
+        )
+        if ctx["rank"] == 0:
+            write_run_metadata(run_dir, {**metadata, "device": device,
+                                        "world_size": ctx["world_size"]})
+            print(f"[train] assembled on {device}: "
+                  f"{metadata['trainable_params']:,} trainable params", flush=True)
+            swap = metadata.get("language_model_swap")
+            if swap:
+                print(f"[train] language-model swap reinitialised "
+                      f"{swap['reinitialised']}; this arm is confounded with "
+                      f"pretrained RhoFold+ unless compared against e_rinalmo_only",
+                      flush=True)
+
+        if args.dry_run:
+            print("[train] dry run: model assembled, no steps executed", flush=True)
+            outcome = {"status": "dry-run"}
+            return 0
+
+        raise NotImplementedError(
+            "The training step needs the dataset wired to RhoFold's forward pass. "
+            "loop.py, dataset.py, shutdown.py and build_model are complete and "
+            "tested; --dry-run validates the configuration end to end."
+        )
+    finally:
+        if ctx["rank"] == 0:
+            result = stop_when_done(
+                not args.no_stop_when_done,
+                reason=f"{args.arm} fold{args.fold} seed{args.seed}: {outcome['status']}",
+            )
+            try:
+                (run_dir / "shutdown.json").write_text(json.dumps(result, indent=2))
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
