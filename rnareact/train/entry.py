@@ -151,16 +151,56 @@ def build_model(
         metadata["atom_pairs"] = list(ATOM_PAIRS)
         metadata["bin_ranges"] = bin_ranges
 
-    trainable = ("encoder.",) if arm["reactivity"] == "learned" else ()
-    if trainable:
-        metadata["frozen"] = freeze_except(model, trainable)
+    # Freezing. Only the language model is frozen -- swap_language_model has
+    # already done that, and RNA-FM ships frozen in RhoFold+'s own embedder.
+    #
+    # Every arm must fine-tune the same RhoFold+ parameters, or the arms are not
+    # comparable. An earlier version froze everything outside "encoder.", which
+    # left the baseline training 27.9M parameters and the learned-conditioning
+    # arm 0.87M: a null result from that arm would have measured the handicap,
+    # not the reactivity.
+    def find_language_model(root):
+        """Locate rna_fm however deeply the wrappers have nested it.
+
+        Bare model:      msa_embedder.rna_fm
+        Conditioned:     rhofold.msa_embedder.embedder.rna_fm
+        The conditioner replaces msa_embedder with a wrapper holding the
+        original at .embedder, so a fixed path reports 0 frozen parameters on
+        the conditioned arms even though 651M are frozen.
+        """
+        node = getattr(root, "rhofold", root)
+        embedder = getattr(node, "msa_embedder", None)
+        while embedder is not None:
+            candidate = getattr(embedder, "rna_fm", None)
+            if candidate is not None:
+                return candidate
+            embedder = getattr(embedder, "embedder", None)
+        return None
+
+    language_model = find_language_model(model)
+    frozen_lm = 0
+    if language_model is not None:
+        for param in language_model.parameters():
+            param.requires_grad_(False)
+            frozen_lm += param.numel()
 
     model.to(device)
     heads.to(device)
-    metadata["trainable_params"] = sum(
-        p.numel() for p in list(model.parameters()) + list(heads.parameters())
-        if p.requires_grad
-    )
+
+    def count(module, predicate):
+        return sum(p.numel() for n, p in module.named_parameters() if predicate(n, p))
+
+    encoder_params = count(model, lambda n, p: p.requires_grad and n.startswith("encoder."))
+    model_params = count(model, lambda n, p: p.requires_grad and not n.startswith("encoder."))
+    head_params = count(heads, lambda n, p: p.requires_grad)
+
+    metadata["trainable_breakdown"] = {
+        "rhofold": model_params,
+        "reactivity_encoder": encoder_params,
+        "heads": head_params,
+        "frozen_language_model": frozen_lm,
+    }
+    metadata["trainable_params"] = model_params + encoder_params + head_params
     return model, heads, metadata
 
 
@@ -224,8 +264,13 @@ def main(argv=None) -> int:
         if ctx["rank"] == 0:
             write_run_metadata(run_dir, {**metadata, "device": device,
                                         "world_size": ctx["world_size"]})
+            breakdown = metadata["trainable_breakdown"]
             print(f"[train] assembled on {device}: "
-                  f"{metadata['trainable_params']:,} trainable params", flush=True)
+                  f"{metadata['trainable_params']:,} trainable "
+                  f"(rhofold {breakdown['rhofold']:,}, "
+                  f"encoder {breakdown['reactivity_encoder']:,}, "
+                  f"heads {breakdown['heads']:,}; "
+                  f"frozen LM {breakdown['frozen_language_model']:,})", flush=True)
             swap = metadata.get("language_model_swap")
             if swap:
                 print(f"[train] language-model swap reinitialised "

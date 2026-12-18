@@ -77,7 +77,9 @@ class TestAssembly:
             assert swap["confounded_with_pretrained"] is True
             assert "msa_embedder.rna_fm_reduction" in swap["reinitialised"]
 
-    def test_learned_arm_wraps_and_trains_only_the_encoder(self):
+    def test_learned_arm_wraps_and_trains_the_encoder_alongside_the_model(self):
+        """It must train the encoder *and* the structure network. Training only
+        the encoder was the 32x handicap the dry run exposed."""
         model, _, meta = build_model(
             "d_learned", rhofold_factory=StubRhoFold, rinalmo_loader=loader,
             bin_ranges=RANGES,
@@ -85,7 +87,8 @@ class TestAssembly:
         assert hasattr(model, "encoder")
         assert meta["conditioning"].startswith("learned")
         names = [n for n, p in model.named_parameters() if p.requires_grad]
-        assert names and all(n.startswith("encoder.") for n in names)
+        assert any(n.startswith("encoder.") for n in names)
+        assert any(not n.startswith("encoder.") for n in names)
 
     def test_rinalmo_arm_without_a_loader_raises(self):
         with pytest.raises(ValueError, match="needs RiNALMo"):
@@ -178,3 +181,52 @@ class TestMainAlwaysStops:
         run = tmp_path / "a_baseline_fold0_seed0" / "run.json"
         assert run.exists()
         assert json.loads(run.read_text())["arm"] == "a_baseline"
+
+
+class TestArmsAreComparable:
+    """Every arm must fine-tune the same RhoFold+ parameters.
+
+    The first version froze everything outside "encoder.", so the baseline
+    trained 27.9M parameters and the learned-conditioning arm 0.87M. A null
+    result from that arm would have measured the 32x handicap, not reactivity.
+    """
+
+    def _counts(self, arm):
+        _, _, meta = build_model(
+            arm, rhofold_factory=StubRhoFold, rinalmo_loader=loader,
+            bin_ranges=RANGES,
+        )
+        return meta["trainable_breakdown"]
+
+    def test_every_arm_trains_the_structure_network(self):
+        for arm in ("a_baseline", "d_learned", "e_rinalmo_only"):
+            assert self._counts(arm)["rhofold"] > 0, f"{arm} froze RhoFold"
+
+    def test_learned_arm_adds_the_encoder_rather_than_replacing_the_model(self):
+        base = self._counts("a_baseline")
+        learned = self._counts("d_learned")
+        assert learned["reactivity_encoder"] > 0
+        assert learned["rhofold"] >= base["rhofold"], \
+            "the learned arm must not train fewer structure parameters"
+        assert learned["heads"] == base["heads"]
+
+    def test_baseline_has_no_encoder_parameters(self):
+        assert self._counts("a_baseline")["reactivity_encoder"] == 0
+
+    def test_the_language_model_is_frozen_on_rinalmo_arms(self):
+        """651M parameters must not be fine-tuned on a few hundred structures."""
+        assert self._counts("e_rinalmo_only")["frozen_language_model"] > 0
+
+    def test_counts_are_within_an_order_of_magnitude(self):
+        counts = {a: self._counts(a)["rhofold"] + self._counts(a)["heads"]
+                  for a in ("a_baseline", "d_learned", "e_rinalmo_only")}
+        smallest, largest = min(counts.values()), max(counts.values())
+        assert largest / smallest < 2, f"arms are not comparable: {counts}"
+
+    def test_frozen_language_model_is_counted_through_the_conditioner(self):
+        """The conditioner nests the embedder, so a fixed lookup path reports
+        zero frozen parameters while 651M are actually frozen."""
+        learned = self._counts("d_learned")
+        rinalmo_only = self._counts("e_rinalmo_only")
+        assert learned["frozen_language_model"] == rinalmo_only["frozen_language_model"]
+        assert learned["frozen_language_model"] > 0
