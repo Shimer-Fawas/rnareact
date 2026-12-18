@@ -242,6 +242,72 @@ def install_flash_attn_stub(*, force: bool = False) -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# The published checkpoint is in the flash-attention layout
+# ---------------------------------------------------------------------------
+#
+# RiNALMo was pre-trained with use_flash_attn=True, so the released state dict
+# names its attention parameters after FlashMultiHeadSelfAttention:
+#
+#     transformer.blocks.N.mh_attn.Wqkv.weight       [3*d, d]  (fused q,k,v)
+#     transformer.blocks.N.mh_attn.out_proj.weight   [d, d]
+#
+# With use_flash_attn=False the model instead builds MultiHeadSelfAttention,
+# which wraps a MultiHeadAttention one level deeper and keeps q, k and v apart:
+#
+#     transformer.blocks.N.mh_attn.mh_attn.to_q.weight    [d, d]
+#     transformer.blocks.N.mh_attn.mh_attn.to_k.weight    [d, d]
+#     transformer.blocks.N.mh_attn.mh_attn.to_v.weight    [d, d]
+#     transformer.blocks.N.mh_attn.mh_attn.out_proj.weight
+#
+# Loading the released checkpoint into the non-flash model with strict=False
+# therefore leaves EVERY attention layer randomly initialised, while the model
+# still loads and runs. It emits plausible-looking garbage.
+#
+# Wqkv's output is rearranged as 'b s (three h d)', so rows [0:d] are q, [d:2d]
+# are k and [2d:3d] are v, with head ordering identical to the separate
+# projections. The two paths also use different RoPE implementations, but both
+# are the GPT-NeoX half-split convention at base 10000 -- flash-attn's
+# RotaryEmbedding(interleaved=False) and RiNALMo's own RotaryPositionEmbedding
+# -- so the mapped weights are numerically equivalent.
+
+_FLASH_ATTN_SUFFIX = ".mh_attn.Wqkv."
+
+
+def convert_flash_state_dict(state: dict) -> tuple[dict, int]:
+    """Rewrite a flash-layout RiNALMo state dict for the non-flash model.
+
+    Returns (converted, n_blocks_converted). A state dict that is already in
+    the non-flash layout passes through unchanged.
+    """
+    out: dict = {}
+    converted = 0
+    for key, value in state.items():
+        if ".mh_attn.rotary_emb." in key:
+            # RoPE tables are derived, not learned: both implementations build
+            # inv_freq as 1/(10000**(arange(0,dim,2)/dim)) in __init__, so the
+            # model's own buffer is already correct. Carrying the flash copy
+            # across would only show up as an unexpected key.
+            continue
+        if _FLASH_ATTN_SUFFIX in key:
+            prefix, _, param = key.partition(_FLASH_ATTN_SUFFIX)
+            dim = value.shape[0] // 3
+            if value.shape[0] != 3 * dim:
+                raise ValueError(
+                    f"{key} has first dimension {value.shape[0]}, which is not "
+                    "divisible by 3; this is not a fused qkv tensor"
+                )
+            for i, name in enumerate(("to_q", "to_k", "to_v")):
+                out[f"{prefix}.mh_attn.mh_attn.{name}.{param}"] = value[i * dim:(i + 1) * dim]
+            converted += 1
+        elif ".mh_attn.out_proj." in key:
+            prefix, _, rest = key.partition(".mh_attn.out_proj.")
+            out[f"{prefix}.mh_attn.mh_attn.out_proj.{rest}"] = value
+        else:
+            out[key] = value
+    return out, converted
+
+
 def load_rinalmo(
     checkpoint: str | None = None,
     *,
@@ -274,12 +340,35 @@ def load_rinalmo(
 
     missing: list[str] = []
     unexpected: list[str] = []
+    converted_blocks = 0
     if checkpoint:
         ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
         state = ckpt.get("state_dict", ckpt.get("model", ckpt))
         state = {k[len("model."):] if k.startswith("model.") else k: v for k, v in state.items()}
+
+        if not use_flash_attn:
+            state, converted_blocks = convert_flash_state_dict(state)
+
         result = model.load_state_dict(state, strict=False)
         missing, unexpected = list(result.missing_keys), list(result.unexpected_keys)
+
+        # Attention weights that fail to map leave the layer random while the
+        # model still runs, so refuse rather than return a broken encoder.
+        # Only learned tensors matter here. Derived buffers such as
+        # rotary_emb.inv_freq are rebuilt by the model and are expected to be
+        # absent from a flash-layout checkpoint.
+        bad_missing = [
+            k for k in missing
+            if "mh_attn" in k and (k.endswith(".weight") or k.endswith(".bias"))
+        ]
+        if bad_missing or unexpected:
+            raise RuntimeError(
+                "RiNALMo checkpoint did not map onto the model: "
+                f"{len(bad_missing)} attention tensors missing "
+                f"(e.g. {bad_missing[:3]}), {len(unexpected)} unexpected "
+                f"(e.g. {unexpected[:3]}). Loading anyway would leave attention "
+                "layers randomly initialised."
+            )
 
     model.eval().to(device)
     for param in model.parameters():
@@ -292,5 +381,6 @@ def load_rinalmo(
         "flash_attn_stubbed": stubbed,
         "missing_keys": missing,
         "unexpected_keys": unexpected,
+        "converted_attention_blocks": converted_blocks,
     }
     return model, info

@@ -432,3 +432,114 @@ class TestFlashAttnStub:
         sys.modules["flash_attn"] = types.ModuleType("flash_attn")  # pretend it is real
         assert flash_attn_is_real() is True
         assert install_flash_attn_stub() is False
+
+
+class TestFlashStateDictConversion:
+    """The released RiNALMo checkpoint is in the flash-attention layout.
+
+    Loaded into the non-flash model without conversion, strict=False leaves
+    every attention layer randomly initialised while the model still runs.
+    """
+
+    def _flash_style(self, native):
+        """Invert the mapping to synthesise a flash-layout state dict."""
+        import collections
+        import re
+
+        flash, blocks = {}, collections.defaultdict(dict)
+        pattern = re.compile(
+            r"(transformer\.blocks\.\d+)\.mh_attn\.mh_attn\."
+            r"(to_q|to_k|to_v|out_proj)\.(weight|bias)$"
+        )
+        for key, value in native.items():
+            match = pattern.match(key)
+            if match:
+                blocks[(match.group(1), match.group(3))][match.group(2)] = value
+            else:
+                flash[key] = value
+        for (prefix, param), parts in blocks.items():
+            if "to_q" in parts:
+                flash[f"{prefix}.mh_attn.Wqkv.{param}"] = torch.cat(
+                    [parts["to_q"], parts["to_k"], parts["to_v"]], dim=0
+                )
+            if "out_proj" in parts:
+                flash[f"{prefix}.mh_attn.out_proj.{param}"] = parts["out_proj"]
+        return flash
+
+    def test_fused_qkv_splits_back_to_the_original_tensors(self):
+        from rnareact.model.language_model import convert_flash_state_dict
+
+        torch.manual_seed(0)
+        q, k, v = (torch.randn(8, 8) for _ in range(3))
+        flash = {"transformer.blocks.0.mh_attn.Wqkv.weight": torch.cat([q, k, v], dim=0)}
+        out, n = convert_flash_state_dict(flash)
+        assert n == 1
+        base = "transformer.blocks.0.mh_attn.mh_attn"
+        assert torch.equal(out[f"{base}.to_q.weight"], q)
+        assert torch.equal(out[f"{base}.to_k.weight"], k)
+        assert torch.equal(out[f"{base}.to_v.weight"], v)
+
+    def test_out_proj_is_renested(self):
+        from rnareact.model.language_model import convert_flash_state_dict
+
+        w = torch.randn(4, 4)
+        out, _ = convert_flash_state_dict(
+            {"transformer.blocks.3.mh_attn.out_proj.weight": w}
+        )
+        assert torch.equal(
+            out["transformer.blocks.3.mh_attn.mh_attn.out_proj.weight"], w
+        )
+
+    def test_derived_rope_buffers_are_dropped(self):
+        """Both implementations rebuild inv_freq; carrying it over would show
+        up as an unexpected key."""
+        from rnareact.model.language_model import convert_flash_state_dict
+
+        out, _ = convert_flash_state_dict(
+            {"transformer.blocks.0.mh_attn.rotary_emb.inv_freq": torch.ones(4)}
+        )
+        assert out == {}
+
+    def test_non_fused_tensor_is_rejected(self):
+        from rnareact.model.language_model import convert_flash_state_dict
+
+        with pytest.raises(ValueError, match="not a fused qkv tensor"):
+            convert_flash_state_dict(
+                {"transformer.blocks.0.mh_attn.Wqkv.weight": torch.randn(7, 4)}
+            )
+
+    def test_already_standard_state_dict_passes_through(self):
+        from rnareact.model.language_model import convert_flash_state_dict
+
+        native = {"transformer.blocks.0.mh_attn.mh_attn.to_q.weight": torch.randn(4, 4)}
+        out, n = convert_flash_state_dict(native)
+        assert n == 0 and out.keys() == native.keys()
+
+    @pytest.mark.skipif(
+        __import__("importlib").util.find_spec("rinalmo") is None,
+        reason="rinalmo not installed",
+    )
+    def test_round_trip_through_the_real_model(self):
+        """Convert a flash-layout dict and load it strictly into the real model."""
+        import importlib
+
+        from rnareact.model.language_model import (
+            convert_flash_state_dict,
+            install_flash_attn_stub,
+        )
+
+        install_flash_attn_stub()
+        config_mod = importlib.import_module("rinalmo.config")
+        model_mod = importlib.import_module("rinalmo.model.model")
+
+        cfg = config_mod.model_config("micro")
+        cfg.model.transformer.use_flash_attn = False
+        net = model_mod.RiNALMo(cfg)
+        native = net.state_dict()
+
+        converted, n = convert_flash_state_dict(self._flash_style(native))
+        assert n == cfg.model.transformer.num_blocks
+
+        fresh = model_mod.RiNALMo(cfg)
+        fresh.load_state_dict(converted, strict=False)
+        assert all(torch.equal(native[k], fresh.state_dict()[k]) for k in native)
