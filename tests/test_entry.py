@@ -146,9 +146,15 @@ class TestMainAlwaysStops:
                             lambda args: (StubRhoFold, loader))
         return calls
 
+    # The stub factories cannot load the real checkpoints, and pretrained/ is
+    # populated on the GPU box, so point these runs at paths that do not exist.
+    NO_WEIGHTS = ["--rhofold-ckpt", "/nonexistent/rhofold.pt",
+                  "--rinalmo-ckpt", "/nonexistent/rinalmo.pt"]
+
     def test_dry_run_stops_the_instance(self, monkeypatch, tmp_path):
         calls = self._patch_stop(monkeypatch)
-        code = entry.main(["--arm", "a_baseline", "--dry-run", "--out", str(tmp_path)])
+        code = entry.main(["--arm", "a_baseline", "--dry-run",
+                           "--out", str(tmp_path), *self.NO_WEIGHTS])
         assert code == 0
         assert len(calls) == 1 and calls[0]["enabled"] is True
 
@@ -160,7 +166,8 @@ class TestMainAlwaysStops:
             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("CUDA OOM")),
         )
         with pytest.raises(RuntimeError, match="CUDA OOM"):
-            entry.main(["--arm", "a_baseline", "--dry-run", "--out", str(tmp_path)])
+            entry.main(["--arm", "a_baseline", "--dry-run",
+                        "--out", str(tmp_path), *self.NO_WEIGHTS])
         assert len(calls) == 1 and calls[0]["enabled"] is True
 
     def test_a_bad_arm_still_stops_the_instance(self, monkeypatch, tmp_path):
@@ -172,12 +179,13 @@ class TestMainAlwaysStops:
     def test_opt_out_is_passed_through(self, monkeypatch, tmp_path):
         calls = self._patch_stop(monkeypatch)
         entry.main(["--arm", "a_baseline", "--dry-run", "--no-stop-when-done",
-                    "--out", str(tmp_path)])
+                    "--out", str(tmp_path), *self.NO_WEIGHTS])
         assert calls[0]["enabled"] is False
 
     def test_run_metadata_is_written(self, monkeypatch, tmp_path):
         self._patch_stop(monkeypatch)
-        entry.main(["--arm", "a_baseline", "--dry-run", "--out", str(tmp_path)])
+        entry.main(["--arm", "a_baseline", "--dry-run",
+                    "--out", str(tmp_path), *self.NO_WEIGHTS])
         run = tmp_path / "a_baseline_fold0_seed0" / "run.json"
         assert run.exists()
         assert json.loads(run.read_text())["arm"] == "a_baseline"
@@ -230,3 +238,16 @@ class TestArmsAreComparable:
         rinalmo_only = self._counts("e_rinalmo_only")
         assert learned["frozen_language_model"] == rinalmo_only["frozen_language_model"]
         assert learned["frozen_language_model"] > 0
+
+
+def test_a_present_but_mismatched_checkpoint_is_refused(tmp_path, monkeypatch):
+    """Regression: the three shutdown tests passed in CI and failed on the GPU
+    box, because pretrained/ exists there and build_model correctly refused to
+    load the real checkpoint into a stub. The guard was right; the tests were
+    not isolated from the filesystem."""
+    ckpt = tmp_path / "real.pt"
+    torch.save({"model": {"msa_embedder.rna_fm_reduction.weight": torch.zeros(256, 896)}},
+               ckpt)
+    with pytest.raises(RuntimeError, match="refusing to train"):
+        build_model("a_baseline", rhofold_factory=StubRhoFold,
+                    rhofold_ckpt=ckpt, bin_ranges=RANGES)
