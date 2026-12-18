@@ -147,3 +147,28 @@ def test_gpu_is_visible_and_reports_memory():
     for i in range(n):
         props = torch.cuda.get_device_properties(i)
         print(f"cuda:{i} {props.name} {props.total_memory / 1e9:.1f} GB")
+
+
+@needs_rhofold
+def test_e2eformer_returns_pair_features_where_the_tap_expects_them():
+    """train/step.py taps output[1] of E2EformerStack.forward.
+
+    tests/test_step.py mimics the (msa, pair, single) contract with a stub, so
+    only this test catches an upstream change to it.
+    """
+    from rnareact.train.step import PairFeatureTap, find_e2eformer
+
+    model, _, _ = _load_rhofold()
+    model.eval()
+    length, depth = 24, 2
+    tokens = torch.zeros(1, depth, length, dtype=torch.long)
+    fm_tokens = torch.zeros(1, length, dtype=torch.long)
+
+    with PairFeatureTap(find_e2eformer(model)) as tap:
+        with torch.no_grad():
+            model(tokens, fm_tokens, "A" * length)
+
+    assert tap.calls > 0, "the E2Eformer hook never fired"
+    pair = tap.require()
+    assert pair.shape == (1, length, length, C_Z), pair.shape
+    print(f"pair features {tuple(pair.shape)} captured over {tap.calls} recycles")
