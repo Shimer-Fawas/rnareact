@@ -36,6 +36,7 @@ below are the table's own columns rather than an invented set.
 
 from __future__ import annotations
 
+import hashlib
 from collections import defaultdict
 from pathlib import Path
 
@@ -186,8 +187,22 @@ def load_structures(
     atom_pairs: tuple[str, ...] = TABLE_ATOM_PAIRS,
     verify: bool = True,
     holdout: float = 0.0,
+    lw_negative_ratio: float = 10.0,
+    lw_min_separation: int = 4,
+    seed: int = 0,
 ) -> tuple[list[StructureExample], dict]:
-    """Build per-structure examples. Returns (examples, report)."""
+    """Build per-structure examples. Returns (examples, report).
+
+    lw_negative_ratio controls the Leontis-Westhof head's training signal. With
+    the mask covering only annotated pairs, the head is asked to classify pairs
+    it has already been told are pairs: on the first epoch that loss fell below
+    0.01 within 200 steps and then sat at zero, because RhoFold+'s pretrained
+    pair track already encodes base pairing and the mask gave away the hard
+    part. The CASP16 failure this targets is non-canonical *recovery* -- an F1,
+    a detection number -- so the head needs negatives: position pairs that are
+    not annotated pairs, labelled class 0. Set the ratio to 0 to restore the
+    classify-only behaviour.
+    """
     import pandas as pd
 
     chains_frame = pd.read_parquet(chains_path)
@@ -218,8 +233,6 @@ def load_structures(
         # structures are held out on every run and on every rank without a
         # splits table. This is NOT a structural split: it controls nothing for
         # homology, and the paper must not report it as a held-out test set.
-        import hashlib
-
         def held_out(source: str) -> bool:
             digest = hashlib.sha256(source.encode()).hexdigest()
             return (int(digest[:8], 16) % 10_000) / 10_000 < holdout
@@ -252,6 +265,7 @@ def load_structures(
     examples: list[StructureExample] = []
     skipped = {"no_sequence": 0, "too_long": 0, "not_in_split": 0, "no_pairs": 0}
     total_placed = total_unplaced = 0
+    total_positives = total_negatives = 0
 
     for source, entry in pooled.items():
         if keep_sources is not None and source not in keep_sources:
@@ -300,6 +314,29 @@ def load_structures(
                 distances[atom_pair][i, j] = distances[atom_pair][j, i] = value
                 masks[atom_pair][i, j] = masks[atom_pair][j, i] = True
 
+        # Negatives for the LW head: positions that are not annotated pairs.
+        if lw_negative_ratio > 0:
+            positives = int(lw_mask.sum() // 2)
+            wanted = int(round(positives * lw_negative_ratio))
+            if positives and wanted:
+                # hashlib, not hash(): Python randomises string hashing per
+                # process, so hash() would draw different negatives on every
+                # run and on every DDP rank.
+                digest = hashlib.sha256(f"{source}:{seed}".encode()).hexdigest()
+                rng = np.random.default_rng(int(digest[:16], 16))
+                rows_i, cols_j = np.triu_indices(length, k=lw_min_separation)
+                free = ~lw_mask[rows_i, cols_j]
+                rows_i, cols_j = rows_i[free], cols_j[free]
+                if rows_i.size:
+                    take = min(wanted, rows_i.size)
+                    chosen = rng.choice(rows_i.size, size=take, replace=False)
+                    ni, nj = rows_i[chosen], cols_j[chosen]
+                    # label stays 0 ("no pair"); only the mask changes
+                    lw_mask[ni, nj] = True
+                    lw_mask[nj, ni] = True
+                    total_negatives += int(take)
+            total_positives += positives
+
         total_placed += placed
         total_unplaced += unplaced
         examples.append(StructureExample(
@@ -313,6 +350,8 @@ def load_structures(
     report["skipped"] = skipped
     report["pairs_placed"] = total_placed
     report["pairs_unplaced"] = total_unplaced
+    report["lw_positives"] = total_positives
+    report["lw_negatives"] = total_negatives
     report["residues"] = int(sum(e.length for e in examples))
     return examples, report
 

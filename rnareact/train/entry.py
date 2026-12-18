@@ -74,6 +74,13 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "loss exists.")
     parser.add_argument("--holdout", type=float, default=0.1,
                         help="fraction held out when --splits is not given")
+    parser.add_argument("--lw-negative-ratio", type=float, default=10.0,
+                        help="non-pair positions per annotated pair in the LW "
+                             "loss. 0 classifies known pairs only, which "
+                             "collapses to zero loss and says nothing about "
+                             "non-canonical recovery.")
+    parser.add_argument("--lw-min-separation", type=int, default=4,
+                        help="minimum |i-j| for a sampled negative")
     parser.add_argument("--no-stop-when-done", action="store_true",
                         help="leave the GCE instance running after the run")
     parser.add_argument("--dry-run", action="store_true",
@@ -279,6 +286,9 @@ def main(argv=None) -> int:
                 part="train" if args.splits else None,
                 max_len=args.max_len, atom_pairs=atom_pairs,
                 holdout=args.holdout if not args.splits else 0.0,
+                lw_negative_ratio=args.lw_negative_ratio,
+                lw_min_separation=args.lw_min_separation,
+                seed=args.seed,
             )
             if ctx["rank"] == 0:
                 check = report.get("index_check", {})
@@ -287,6 +297,8 @@ def main(argv=None) -> int:
                       f"base agreement {check.get('agreement', float('nan')):.1%}, "
                       f"pairs placed {report.get('pairs_placed', 0):,} / "
                       f"unplaced {report.get('pairs_unplaced', 0):,}, "
+                      f"LW {report.get('lw_positives', 0):,} pairs / "
+                      f"{report.get('lw_negatives', 0):,} negatives, "
                       f"skipped {report['skipped']}", flush=True)
             if not train_examples:
                 raise RuntimeError(

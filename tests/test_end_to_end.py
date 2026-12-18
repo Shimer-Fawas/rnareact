@@ -153,7 +153,7 @@ class TestLoader:
         paths = write_tables(tmp_path)
         examples, report = load_structures(
             paths["chain_sequences"], paths["pairs_curated"], paths["splits"],
-            max_len=64,
+            max_len=64, lw_negative_ratio=0.0,   # annotated pairs only
         )
         assert report["examples"] == 4 and len(examples) == 4
         example = examples[0]
@@ -303,3 +303,98 @@ class TestFullRun:
         newest = max(run_dir.glob("ck_*.pt"), key=lambda p: p.stat().st_mtime)
         payload = torch.load(newest, map_location="cpu", weights_only=False)
         assert payload["state"]["step"] == 4, "a finished run trained again"
+
+
+class TestLeontisWesthofNegatives:
+    """The LW head needs negatives.
+
+    With the mask covering only annotated pairs, the first epoch drove that
+    loss below 0.01 within 200 steps and then to zero: the head classifies
+    pairs it is told are pairs, and RhoFold+'s pretrained pair track already
+    encodes base pairing. Non-canonical recovery is a detection problem, so the
+    head has to see position pairs that are not pairs.
+    """
+
+    def _load(self, tmp_path, **kwargs):
+        paths = write_tables(tmp_path, structures=2, length=24)
+        return load_structures(paths["chain_sequences"], paths["pairs_curated"],
+                               paths["splits"], max_len=64, **kwargs)
+
+    def test_negatives_are_added_at_the_requested_ratio(self, tmp_path):
+        examples, report = self._load(tmp_path, lw_negative_ratio=10.0)
+        example = examples[0]
+        positives = int((example.lw_labels > 0).sum()) // 2
+        masked = int(example.lw_mask.sum()) // 2
+        assert positives == 3
+        assert masked == pytest.approx(positives * 11, abs=1)
+        assert report["lw_negatives"] == report["lw_positives"] * 10
+
+    def test_negatives_are_labelled_no_pair(self, tmp_path):
+        examples, _ = self._load(tmp_path, lw_negative_ratio=10.0)
+        example = examples[0]
+        negatives = example.lw_mask & (example.lw_labels == 0)
+        assert negatives.sum() > 0
+        # Every annotated pair in this fixture carries a real family.
+        assert int((example.lw_labels > 0).sum()) == 6
+
+    def test_negatives_never_land_on_an_annotated_pair(self, tmp_path):
+        bare, _ = self._load(tmp_path, lw_negative_ratio=0.0)
+        withneg, _ = self._load(tmp_path, lw_negative_ratio=10.0)
+        annotated = bare[0].lw_mask
+        added = withneg[0].lw_mask & ~annotated
+        assert not (added & annotated).any()
+        assert (withneg[0].lw_labels[annotated] == bare[0].lw_labels[annotated]).all()
+
+    def test_minimum_separation_is_respected(self, tmp_path):
+        examples, _ = self._load(tmp_path, lw_negative_ratio=20.0,
+                                 lw_min_separation=6)
+        bare, _ = self._load(tmp_path, lw_negative_ratio=0.0)
+        added = examples[0].lw_mask & ~bare[0].lw_mask
+        rows, cols = np.where(added)
+        assert rows.size > 0
+        assert np.all(np.abs(rows - cols) >= 6)
+
+    def test_the_mask_stays_symmetric(self, tmp_path):
+        examples, _ = self._load(tmp_path, lw_negative_ratio=10.0)
+        assert np.array_equal(examples[0].lw_mask, examples[0].lw_mask.T)
+
+    def test_sampling_is_reproducible_across_processes(self, tmp_path):
+        """Python randomises string hashing per process, so hash() would draw
+        different negatives on every run and on every DDP rank."""
+        first, _ = self._load(tmp_path, lw_negative_ratio=10.0, seed=7)
+        second, _ = self._load(tmp_path, lw_negative_ratio=10.0, seed=7)
+        assert np.array_equal(first[0].lw_mask, second[0].lw_mask)
+
+        other, _ = self._load(tmp_path, lw_negative_ratio=10.0, seed=8)
+        assert not np.array_equal(first[0].lw_mask, other[0].lw_mask)
+
+    def test_ratio_zero_restores_classify_only(self, tmp_path):
+        examples, report = self._load(tmp_path, lw_negative_ratio=0.0)
+        assert report["lw_negatives"] == 0
+        assert int(examples[0].lw_mask.sum()) == int((examples[0].lw_labels > 0).sum())
+
+    def test_the_loss_is_no_longer_trivially_zero(self, tmp_path):
+        """A head that only sees pairs reaches zero loss; with negatives it has
+        to discriminate, so an untrained head cannot be near zero."""
+        import torch.nn as nn
+
+        from rnareact.model.heads import AuxDistHead, LWTypeHead
+        from rnareact.train.step import compute_losses
+
+        examples, _ = self._load(tmp_path, lw_negative_ratio=10.0)
+        batch = collate(examples[:1])
+        # Heads keyed on the table's own atom-pair names, not the older set.
+        heads = nn.ModuleDict({
+            "distance": AuxDistHead(
+                c_in=128, atom_pairs=TABLE_ATOM_PAIRS,
+                bin_ranges={p: (2.0, 40.0) for p in TABLE_ATOM_PAIRS},
+                dropout=0.0,
+            ),
+            "lw": LWTypeHead(c_in=128, dropout=0.0),
+        }).eval()
+        length = examples[0].length
+        with torch.no_grad():
+            _, logged = compute_losses(
+                torch.randn(1, length, length, 128), heads, batch
+            )
+        assert logged["lw"] > 0.1, logged
