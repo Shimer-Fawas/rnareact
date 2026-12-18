@@ -187,6 +187,7 @@ def load_structures(
     atom_pairs: tuple[str, ...] = TABLE_ATOM_PAIRS,
     verify: bool = True,
     holdout: float = 0.0,
+    holdout_invert: bool = False,
     lw_negative_ratio: float = 10.0,
     lw_min_separation: int = 4,
     seed: int = 0,
@@ -237,8 +238,10 @@ def load_structures(
             digest = hashlib.sha256(source.encode()).hexdigest()
             return (int(digest[:8], 16) % 10_000) / 10_000 < holdout
 
-        keep_sources = {s for s in pooled if not held_out(s)}
+        keep_sources = {s for s in pooled
+                        if held_out(s) == holdout_invert}
         report["holdout_fraction"] = holdout
+        report["holdout_invert"] = holdout_invert
         report["holdout_sources"] = len(pooled) - len(keep_sources)
     if splits_path is not None:
         splits = pd.read_parquet(splits_path)

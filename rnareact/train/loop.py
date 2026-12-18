@@ -93,6 +93,7 @@ def save_checkpoint(
     state: TrainState,
     config: dict,
     scheduler=None,
+    heads=None,
 ) -> Path:
     """Write a checkpoint atomically.
 
@@ -102,8 +103,12 @@ def save_checkpoint(
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # The auxiliary heads are a separate ModuleDict, so they are NOT in the
+    # model's state dict. Omitting them produced checkpoints that loaded
+    # cleanly and scored randomly initialised heads.
     payload = {
         "model": (model.module if hasattr(model, "module") else model).state_dict(),
+        "heads": heads.state_dict() if heads is not None else None,
         "optimizer": optimizer.state_dict() if optimizer is not None else None,
         "scheduler": scheduler.state_dict() if scheduler is not None else None,
         "state": state.to_dict(),
@@ -117,7 +122,8 @@ def save_checkpoint(
 
 
 def load_checkpoint(
-    path: str | Path, *, model=None, optimizer=None, scheduler=None, map_location="cpu"
+    path: str | Path, *, model=None, optimizer=None, scheduler=None,
+    heads=None, map_location="cpu",
 ) -> tuple[TrainState, dict]:
     """Restore a checkpoint. Returns (state, config)."""
     payload = torch.load(Path(path), map_location=map_location, weights_only=False)
@@ -128,6 +134,14 @@ def load_checkpoint(
         optimizer.load_state_dict(payload["optimizer"])
     if scheduler is not None and payload.get("scheduler") is not None:
         scheduler.load_state_dict(payload["scheduler"])
+    if heads is not None:
+        if payload.get("heads") is None:
+            raise RuntimeError(
+                f"{Path(path).name} carries no head weights, so scoring it "
+                "would report randomly initialised heads. It predates the fix; "
+                "retrain or evaluate a newer checkpoint."
+            )
+        heads.load_state_dict(payload["heads"])
     return TrainState.from_dict(payload["state"]), payload.get("config", {})
 
 

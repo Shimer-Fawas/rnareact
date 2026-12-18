@@ -398,3 +398,70 @@ class TestLeontisWesthofNegatives:
                 torch.randn(1, length, length, 128), heads, batch
             )
         assert logged["lw"] > 0.1, logged
+
+
+class TestTrainThenEvaluate:
+    """Train, then score the checkpoint the training wrote.
+
+    This is the path that caught the missing head weights: the checkpoint
+    loaded cleanly and the evaluation would have reported randomly initialised
+    heads as a result.
+    """
+
+    def test_a_checkpoint_can_be_scored(self, tmp_path, monkeypatch):
+        from rnareact.eval import run_eval
+        from rnareact.train.loop import load_checkpoint
+
+        paths = write_tables(tmp_path, structures=6, length=20)
+        monkeypatch.setattr(entry, "real_factories",
+                            lambda args: (StubRhoFold, loader))
+        monkeypatch.setattr(entry, "stop_when_done", lambda enabled, **kw: {})
+
+        out = tmp_path / "runs"
+        entry.main([
+            "--arm", "a_baseline", "--out", str(out), "--epochs", "1",
+            "--chains", str(paths["chain_sequences"]),
+            "--pairs", str(paths["pairs_curated"]),
+            "--max-len", "64", "--precision", "fp32", "--checkpoint-every", "100",
+            "--holdout", "0.4",
+            "--rhofold-ckpt", "/nonexistent/r.pt", "--rinalmo-ckpt", "/nonexistent/l.pt",
+        ])
+
+        checkpoint = max((out / "a_baseline_fold0_seed0").glob("ck_*.pt"),
+                        key=lambda p: p.stat().st_mtime)
+        payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        assert payload["heads"] is not None, "head weights were not saved"
+
+        # Rebuild the heads the way entry.py does, then load the saved weights.
+        import torch.nn as nn
+
+        from rnareact.model.heads import AuxDistHead, LWTypeHead
+        from rnareact.train.data import fit_bin_ranges_from_table
+
+        bin_ranges = fit_bin_ranges_from_table(pd.read_parquet(paths["pairs_curated"]))
+        heads = nn.ModuleDict({
+            "distance": AuxDistHead(c_in=128, atom_pairs=tuple(bin_ranges),
+                                    bin_ranges=bin_ranges),
+            "lw": LWTypeHead(c_in=128),
+        })
+        with torch.no_grad():
+            for p in heads.parameters():
+                p.zero_()
+        state, config = load_checkpoint(checkpoint, heads=heads)
+        assert config["arm"] == "a_baseline" and state.step > 0
+        assert any(p.abs().sum() > 0 for p in heads.parameters()), \
+            "head weights did not load"
+
+    def test_scoring_runs_over_the_holdout_not_the_training_set(self, tmp_path):
+        """holdout_invert selects the complement, so evaluation never scores a
+        structure the model was trained on."""
+        paths = write_tables(tmp_path, structures=10, length=20)
+        train, _ = load_structures(paths["chain_sequences"], paths["pairs_curated"],
+                                   None, max_len=64, holdout=0.4)
+        held, _ = load_structures(paths["chain_sequences"], paths["pairs_curated"],
+                                  None, max_len=64, holdout=0.4,
+                                  holdout_invert=True)
+        train_sources = {e.source for e in train}
+        held_sources = {e.source for e in held}
+        assert held_sources and not (train_sources & held_sources)
+        assert train_sources | held_sources == {f"{1000 + s}X" for s in range(10)}

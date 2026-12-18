@@ -354,7 +354,7 @@ def main(argv=None) -> int:
             found = latest_checkpoint(run_dir)
             if found is not None:
                 start, _ = load_checkpoint(found, model=model, optimizer=optimizer,
-                                           map_location=device)
+                                           heads=heads, map_location=device)
                 print(f"[train] resumed from {found.name} at step {start.step}",
                       flush=True)
 
@@ -404,7 +404,7 @@ def main(argv=None) -> int:
                             and ctx["rank"] == 0):
                         state.wall_seconds = time.time() - began
                         save_checkpoint(run_dir / f"ck_{state.step}.pt", model=model,
-                                        optimizer=optimizer, state=state,
+                                        optimizer=optimizer, state=state, heads=heads,
                                         config={"arm": args.arm, **vars(args)})
                 if guard.triggered:
                     break
@@ -412,7 +412,7 @@ def main(argv=None) -> int:
         if ctx["rank"] == 0:
             state.wall_seconds = time.time() - began
             save_checkpoint(run_dir / f"ck_{state.step}.pt", model=model,
-                            optimizer=optimizer, state=state,
+                            optimizer=optimizer, state=state, heads=heads,
                             config={"arm": args.arm, **vars(args)})
             print(f"[train] finished at step {state.step} "
                   f"({state.wall_seconds / 60:.1f} min)", flush=True)

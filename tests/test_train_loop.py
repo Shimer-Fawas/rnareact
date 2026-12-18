@@ -278,3 +278,45 @@ def test_run_metadata_records_what_ran(tmp_path):
     data = json.loads(Path(path).read_text())
     assert data["arm"] == "d_learned"
     assert "msa_embedder.rna_fm_reduction" in data["reinitialised"]
+
+
+class TestHeadsAreCheckpointed:
+    """Regression: the auxiliary heads are a separate ModuleDict, so they were
+    not in the model's state dict. The checkpoints loaded cleanly and scoring
+    them would have reported randomly initialised heads."""
+
+    def _heads(self):
+        torch.manual_seed(0)
+        return nn.ModuleDict({"distance": nn.Linear(8, 4), "lw": nn.Linear(8, 3)})
+
+    def test_heads_round_trip(self, tmp_path):
+        model, heads = nn.Linear(4, 4), self._heads()
+        opt = torch.optim.Adam(list(model.parameters()) + list(heads.parameters()))
+        save_checkpoint(tmp_path / "ck.pt", model=model, optimizer=opt,
+                        state=TrainState(step=3), config={}, heads=heads)
+
+        fresh = self._heads()
+        with torch.no_grad():
+            for p in fresh.parameters():
+                p.zero_()
+        load_checkpoint(tmp_path / "ck.pt", model=nn.Linear(4, 4), heads=fresh)
+        for a, b in zip(heads.parameters(), fresh.parameters()):
+            assert torch.equal(a, b)
+
+    def test_a_checkpoint_without_heads_is_refused(self, tmp_path):
+        """Scoring one would report randomly initialised heads as a result."""
+        model = nn.Linear(4, 4)
+        opt = torch.optim.Adam(model.parameters())
+        save_checkpoint(tmp_path / "old.pt", model=model, optimizer=opt,
+                        state=TrainState(), config={})      # no heads=
+        with pytest.raises(RuntimeError, match="no head weights"):
+            load_checkpoint(tmp_path / "old.pt", model=nn.Linear(4, 4),
+                            heads=self._heads())
+
+    def test_loading_without_asking_for_heads_still_works(self, tmp_path):
+        model = nn.Linear(4, 4)
+        opt = torch.optim.Adam(model.parameters())
+        save_checkpoint(tmp_path / "ck.pt", model=model, optimizer=opt,
+                        state=TrainState(step=9), config={})
+        state, _ = load_checkpoint(tmp_path / "ck.pt", model=nn.Linear(4, 4))
+        assert state.step == 9
