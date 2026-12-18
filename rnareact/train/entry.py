@@ -26,6 +26,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .data import TABLE_ATOM_PAIRS, collate, fit_bin_ranges_from_table, load_structures
 from .loop import (
     PreemptionGuard,
     TrainState,
@@ -36,6 +37,7 @@ from .loop import (
     write_run_metadata,
 )
 from .shutdown import stop_when_done
+from .step import train_step
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -146,9 +148,12 @@ def build_model(
     # 5. Heads, then freezing.
     heads = torch.nn.ModuleDict()
     if arm["aux_heads"]:
-        heads["distance"] = AuxDistHead(c_in=128, bin_ranges=bin_ranges)
+        atom_pairs = tuple(bin_ranges) if bin_ranges else ATOM_PAIRS
+        heads["distance"] = AuxDistHead(
+            c_in=128, atom_pairs=atom_pairs, bin_ranges=bin_ranges
+        )
         heads["lw"] = LWTypeHead(c_in=128)
-        metadata["atom_pairs"] = list(ATOM_PAIRS)
+        metadata["atom_pairs"] = list(atom_pairs)
         metadata["bin_ranges"] = bin_ranges
 
     # Freezing. Only the language model is frozen -- swap_language_model has
@@ -247,6 +252,31 @@ def main(argv=None) -> int:
                   f"world_size={ctx['world_size']} out={run_dir}", flush=True)
 
         device = f"cuda:{ctx['local_rank']}" if torch.cuda.is_available() else "cpu"
+
+        # Data first: a schema problem should fail before two checkpoints load.
+        train_examples: list = []
+        bin_ranges = None
+        atom_pairs = TABLE_ATOM_PAIRS
+        if args.chains and args.pairs:
+            import pandas as pd
+
+            bin_ranges = fit_bin_ranges_from_table(pd.read_parquet(args.pairs))
+            atom_pairs = tuple(bin_ranges)
+            train_examples, report = load_structures(
+                args.chains, args.pairs, args.splits, fold=args.fold,
+                part="train", max_len=args.max_len, atom_pairs=atom_pairs,
+            )
+            if ctx["rank"] == 0:
+                check = report.get("index_check", {})
+                print(f"[data] {report['examples']} structures, "
+                      f"{report['residues']:,} residues, "
+                      f"index agreement {check.get('agreement', float('nan')):.1%}, "
+                      f"skipped {report['skipped']}", flush=True)
+            if not train_examples:
+                raise RuntimeError(
+                    f"no training structures survived the filters: {report}"
+                )
+
         rhofold_factory, rinalmo_loader = real_factories(args)
 
         # Assemble the real model. This is the expensive validation: it loads
@@ -259,6 +289,7 @@ def main(argv=None) -> int:
             rhofold_ckpt=args.rhofold_ckpt if args.rhofold_ckpt.exists() else None,
             rinalmo_loader=rinalmo_loader,
             rinalmo_ckpt=args.rinalmo_ckpt if args.rinalmo_ckpt.exists() else None,
+            bin_ranges=bin_ranges,
             device=device,
         )
         if ctx["rank"] == 0:
@@ -283,11 +314,81 @@ def main(argv=None) -> int:
             outcome = {"status": "dry-run"}
             return 0
 
-        raise NotImplementedError(
-            "The training step needs the dataset wired to RhoFold's forward pass. "
-            "loop.py, dataset.py, shutdown.py and build_model are complete and "
-            "tested; --dry-run validates the configuration end to end."
+        # ---- training ----
+        optimizer = torch.optim.AdamW(
+            [p for p in list(model.parameters()) + list(heads.parameters())
+             if p.requires_grad],
+            lr=args.lr, weight_decay=0.01,
         )
+
+        start = TrainState()
+        if args.resume:
+            found = latest_checkpoint(run_dir)
+            if found is not None:
+                start, _ = load_checkpoint(found, model=model, optimizer=optimizer,
+                                           map_location=device)
+                print(f"[train] resumed from {found.name} at step {start.step}",
+                      flush=True)
+
+        if ctx["distributed"]:
+            torch.distributed.init_process_group(backend="nccl")
+            model = torch.nn.parallel.DistributedDataParallel(
+                model, device_ids=[ctx["local_rank"]],
+                find_unused_parameters=True,  # heads read a tapped tensor
+            )
+
+        state = start
+        began = time.time()
+        # Derive the epoch from the step count rather than trusting
+        # state.epoch, which records the epoch that was running: resuming from
+        # it re-ran a completed epoch (8 steps became 12). Integer division
+        # also restarts a partially completed epoch, which is what we want
+        # after a preemption.
+        steps_per_epoch = max(1, len(train_examples))
+        first_epoch = state.step // steps_per_epoch
+        if first_epoch >= args.epochs and ctx["rank"] == 0:
+            print(f"[train] already at epoch {first_epoch} of {args.epochs}; "
+                  "nothing to do", flush=True)
+        with PreemptionGuard() as guard:
+            for epoch in range(first_epoch, args.epochs):
+                state.epoch = epoch
+                order = list(range(len(train_examples)))
+                random.Random(args.seed + epoch).shuffle(order)
+                for position in order:
+                    if guard.triggered:
+                        print(f"[train] {guard.signal_name} at step {state.step}; "
+                              "checkpointing", flush=True)
+                        break
+                    batch = collate([train_examples[position]], atom_pairs=atom_pairs)
+                    logged = train_step(
+                        model, heads, batch, optimizer, arm=arm,
+                        precision=args.precision, device=device,
+                    )
+                    state.step += 1
+                    state.samples_seen += 1
+                    if state.step % 20 == 0 and ctx["rank"] == 0:
+                        print(f"[train] epoch {epoch} step {state.step} "
+                              f"loss {logged['total']:.4f} "
+                              f"lw {logged['lw']:.4f} L={batch['length']}",
+                              flush=True)
+                    if (state.step % args.checkpoint_every == 0
+                            and ctx["rank"] == 0):
+                        state.wall_seconds = time.time() - began
+                        save_checkpoint(run_dir / f"ck_{state.step}.pt", model=model,
+                                        optimizer=optimizer, state=state,
+                                        config={"arm": args.arm, **vars(args)})
+                if guard.triggered:
+                    break
+
+        if ctx["rank"] == 0:
+            state.wall_seconds = time.time() - began
+            save_checkpoint(run_dir / f"ck_{state.step}.pt", model=model,
+                            optimizer=optimizer, state=state,
+                            config={"arm": args.arm, **vars(args)})
+            print(f"[train] finished at step {state.step} "
+                  f"({state.wall_seconds / 60:.1f} min)", flush=True)
+        outcome = {"status": f"completed at step {state.step}"}
+        return 0
     finally:
         if ctx["rank"] == 0:
             result = stop_when_done(

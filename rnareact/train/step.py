@@ -90,9 +90,20 @@ def compute_losses(
     """
     logged: dict[str, float] = {}
 
-    dist_logits = heads["distance"](pair_fea)
+    dist_head = heads["distance"]
+    dist_logits = dist_head(pair_fea)
+
+    # The loader stores distances in Angstroms; the head needs bin indices, and
+    # the bin ranges live on the head so there is one source of truth for them.
+    targets = {}
+    for name, value in batch["distance_targets"].items():
+        targets[name] = (
+            dist_head.bin_targets(name, value)
+            if value.dtype.is_floating_point else value
+        )
+
     dist_total, dist_parts = masked_distance_loss(
-        dist_logits, batch["distance_targets"], batch["distance_masks"], weights
+        dist_logits, targets, batch["distance_masks"], weights
     )
     logged.update({f"dist/{k}": v for k, v in dist_parts.items()})
 
