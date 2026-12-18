@@ -2,6 +2,7 @@
 gets stopped. CPU only, stubs in place of the real networks."""
 
 import json
+import os
 
 import pytest
 
@@ -251,3 +252,77 @@ def test_a_present_but_mismatched_checkpoint_is_refused(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="refusing to train"):
         build_model("a_baseline", rhofold_factory=StubRhoFold,
                     rhofold_ckpt=ckpt, bin_ranges=RANGES)
+
+
+class TestInterruptedRunsKeepTheInstance:
+    # test_step's stub has a working embedder and E2Eformer, which the trunk
+    # forward needs; this module's stub only models the language-model slot.
+    """Regression: sending SIGTERM to restart a job stopped the whole instance.
+
+    The guard broke the loop, main() returned 0, and the finally block read
+    that as a finished run and shut the box down -- taking the SSH session and
+    the replacement run with it.
+    """
+
+    def test_an_interrupted_run_does_not_stop_the_instance(self, monkeypatch, tmp_path):
+        import signal
+
+        calls = []
+        monkeypatch.setattr(
+            entry, "stop_when_done",
+            lambda enabled, **kw: calls.append({"enabled": enabled, **kw}) or {},
+        )
+        pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        from tests.test_end_to_end import write_tables
+        from tests.test_step import StubRhoFold as TrunkStub
+
+        monkeypatch.setattr(entry, "real_factories",
+                            lambda args: (TrunkStub, loader))
+
+        paths = write_tables(tmp_path, structures=6, length=16)
+
+        real_step = entry.train_step
+
+        def step_then_signal(*args, **kwargs):
+            result = real_step(*args, **kwargs)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return result
+
+        monkeypatch.setattr(entry, "train_step", step_then_signal)
+        code = entry.main([
+            "--arm", "a_baseline", "--out", str(tmp_path / "runs"), "--epochs", "2",
+            "--chains", str(paths["chain_sequences"]),
+            "--pairs", str(paths["pairs_curated"]),
+            "--max-len", "64", "--precision", "fp32",
+            "--rhofold-ckpt", "/nonexistent/r.pt", "--rinalmo-ckpt", "/nonexistent/l.pt",
+        ])
+        assert code == 0
+        assert len(calls) == 1
+        assert calls[0]["enabled"] is False, "an interrupted run stopped the instance"
+        assert "interrupted by SIGTERM" in calls[0]["reason"]
+
+    def test_a_completed_run_still_stops_the_instance(self, monkeypatch, tmp_path):
+        calls = []
+        monkeypatch.setattr(
+            entry, "stop_when_done",
+            lambda enabled, **kw: calls.append({"enabled": enabled, **kw}) or {},
+        )
+        pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        from tests.test_end_to_end import write_tables
+        from tests.test_step import StubRhoFold as TrunkStub
+
+        monkeypatch.setattr(entry, "real_factories",
+                            lambda args: (TrunkStub, loader))
+
+        paths = write_tables(tmp_path, structures=4, length=16)
+        entry.main([
+            "--arm", "a_baseline", "--out", str(tmp_path / "runs"), "--epochs", "1",
+            "--chains", str(paths["chain_sequences"]),
+            "--pairs", str(paths["pairs_curated"]),
+            "--max-len", "64", "--precision", "fp32",
+            "--rhofold-ckpt", "/nonexistent/r.pt", "--rinalmo-ckpt", "/nonexistent/l.pt",
+        ])
+        assert calls[0]["enabled"] is True
+        assert "completed at step" in calls[0]["reason"]

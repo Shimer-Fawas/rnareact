@@ -367,6 +367,7 @@ def main(argv=None) -> int:
 
         state = start
         began = time.time()
+        interrupted_by = None
         # Derive the epoch from the step count rather than trusting
         # state.epoch, which records the epoch that was running: resuming from
         # it re-ran a completed epoch (8 steps became 12). Integer division
@@ -384,6 +385,7 @@ def main(argv=None) -> int:
                 random.Random(args.seed + epoch).shuffle(order)
                 for position in order:
                     if guard.triggered:
+                        interrupted_by = guard.signal_name
                         print(f"[train] {guard.signal_name} at step {state.step}; "
                               "checkpointing", flush=True)
                         break
@@ -414,14 +416,26 @@ def main(argv=None) -> int:
             save_checkpoint(run_dir / f"ck_{state.step}.pt", model=model,
                             optimizer=optimizer, state=state, heads=heads,
                             config={"arm": args.arm, **vars(args)})
-            print(f"[train] finished at step {state.step} "
-                  f"({state.wall_seconds / 60:.1f} min)", flush=True)
-        outcome = {"status": f"completed at step {state.step}"}
+            print(f"[train] {'interrupted' if interrupted_by else 'finished'} "
+                  f"at step {state.step} ({state.wall_seconds / 60:.1f} min)",
+                  flush=True)
+
+        # A signal-interrupted run is not a finished run. Treating it as one
+        # meant that sending SIGTERM to restart a job stopped the whole
+        # instance: the guard broke the loop, the function returned 0, and the
+        # finally block shut the box down, killing the SSH session with it.
+        # A spot preemption is the exception -- there the instance is being
+        # reclaimed regardless, so stopping it changes nothing.
+        if interrupted_by:
+            outcome = {"status": f"interrupted by {interrupted_by} at step "
+                                 f"{state.step}", "keep_instance": True}
+        else:
+            outcome = {"status": f"completed at step {state.step}"}
         return 0
     finally:
         if ctx["rank"] == 0:
             result = stop_when_done(
-                not args.no_stop_when_done,
+                not args.no_stop_when_done and not outcome.get("keep_instance"),
                 reason=f"{args.arm} fold{args.fold} seed{args.seed}: {outcome['status']}",
             )
             try:
