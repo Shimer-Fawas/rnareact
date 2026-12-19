@@ -38,8 +38,17 @@ PAIR_COLUMNS = [
 
 
 def write_tables(tmp_path, *, structures=4, length=20, shift_indices=False,
-                 scramble_chain_order=False):
-    """Synthetic tables with the production schema, including a two-chain entry."""
+                 scramble_chain_order=False, lw_style="suffix"):
+    """Synthetic tables with the production schema, including a two-chain entry.
+
+    lw_style defaults to "suffix" because that is what the curated table really
+    writes ("WWc"). The fixture used to write the code's own spelling ("cWW"),
+    which is why the whole suite passed while every label in the real table
+    failed to map and the LW head trained against an all-"none" target.
+    """
+    def spell(family):
+        return family if lw_style == "prefix" else family[1:] + family[0]
+
     rng = np.random.default_rng(0)
     chain_rows, pair_rows, split_rows = [], [], []
 
@@ -82,7 +91,7 @@ def write_tables(tmp_path, *, structures=4, length=20, shift_indices=False,
                 "i_resseq": i_resseq, "j_resseq": j_resseq,
                 "i_base": pooled[i], "j_base": pooled[j],
                 "i_original": pooled[i], "j_original": pooled[j],
-                "lw": "cWW" if (i + j) % 2 else "tWH",
+                "lw": spell("cWW") if (i + j) % 2 else spell("tWH"),
                 "P_P": float(rng.uniform(10, 22)),
                 "C1p_C1p": float(rng.uniform(8, 14)),
                 "N_N": float(rng.uniform(2, 10)),
@@ -465,3 +474,74 @@ class TestTrainThenEvaluate:
         held_sources = {e.source for e in held}
         assert held_sources and not (train_sources & held_sources)
         assert train_sources | held_sources == {f"{1000 + s}X" for s in range(10)}
+
+
+class TestLeontisWesthofLabelsSurviveTheTable:
+    """The bug that made the LW head's loss 0.0000 for three training runs.
+
+    The curated table writes "WWc"; LW_CLASSES writes "cWW". lw_index.get()
+    returned None for every row and the label was left at 0, so every masked
+    position -- positive and negative alike -- carried target class "none".
+    """
+
+    def test_the_tables_own_spelling_produces_labels(self, tmp_path):
+        pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        paths = write_tables(tmp_path, structures=4, length=20,
+                             lw_style="suffix")
+        examples, report = load_structures(
+            paths["chain_sequences"], paths["pairs_curated"], None,
+            max_len=64, atom_pairs=("P_P",), lw_negative_ratio=0.0,
+        )
+        assert examples
+        labelled = sum(int((e.lw_labels != 0).sum() // 2) for e in examples)
+        assert labelled == report["lw_positives"] > 0, (
+            "every annotated pair should carry a Leontis-Westhof class"
+        )
+        assert report["lw_unmapped"] == 0
+
+    def test_both_spellings_give_the_same_labels(self, tmp_path):
+        pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        out = {}
+        for style in ("prefix", "suffix"):
+            folder = tmp_path / style
+            folder.mkdir()
+            paths = write_tables(folder, structures=4, length=20,
+                                 lw_style=style)
+            examples, _ = load_structures(
+                paths["chain_sequences"], paths["pairs_curated"], None,
+                max_len=64, atom_pairs=("P_P",), lw_negative_ratio=0.0,
+            )
+            out[style] = [e.lw_labels.tolist() for e in examples]
+        assert out["prefix"] == out["suffix"]
+
+    def test_an_unmappable_vocabulary_is_refused(self, tmp_path):
+        pytest.importorskip("pandas")
+        pd = pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        paths = write_tables(tmp_path, structures=4, length=20)
+        frame = pd.read_parquet(paths["pairs_curated"])
+        frame["lw"] = "WATSON-CRICK"          # a vocabulary nothing maps
+        frame.to_parquet(paths["pairs_curated"], index=False)
+        with pytest.raises(IntegrityError, match="do not map onto LW_CLASSES"):
+            load_structures(
+                paths["chain_sequences"], paths["pairs_curated"], None,
+                max_len=64, atom_pairs=("P_P",), lw_negative_ratio=0.0,
+            )
+
+    def test_untyped_pairs_are_not_counted_as_a_mismatch(self, tmp_path):
+        pytest.importorskip("pandas")
+        pd = pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        paths = write_tables(tmp_path, structures=4, length=20)
+        frame = pd.read_parquet(paths["pairs_curated"])
+        frame["lw"] = "XXX"            # 22.8% of the real table is untyped
+        frame.to_parquet(paths["pairs_curated"], index=False)
+        examples, report = load_structures(
+            paths["chain_sequences"], paths["pairs_curated"], None,
+            max_len=64, atom_pairs=("P_P",), lw_negative_ratio=0.0,
+        )
+        assert report["lw_typed"] == 0 and report["lw_unmapped"] == 0
+        assert report["lw_positives"] > 0      # still annotated pairs
+        assert all(int((e.lw_labels != 0).sum()) == 0 for e in examples)

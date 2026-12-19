@@ -120,18 +120,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pairs", default="data/pairs_curated.parquet")
     ap.add_argument("--min-identity", type=float, default=0.98)
     ap.add_argument("--out", default="data/match_clusters.parquet")
+    ap.add_argument("--all-structures", action="store_true",
+                    help="cluster every chain in --sequences, not only the "
+                         "RMDB-matched ones. The matched subset is 186 of "
+                         "2,079 structures, so a split built from it covers "
+                         "9% of the training set and the rest falls back to a "
+                         "hash holdout, which is not a structural split.")
     args = ap.parse_args(argv)
 
-    matches = read(Path(args.matches))
     seqdf = read(Path(args.sequences))
 
-    keep = matches[matches["identity"] >= args.min_identity]
-    wanted = set(zip(keep["source"].astype(str), keep["chain"].astype(str)))
-    sel = seqdf[[(s, c) in wanted for s, c in
-                 zip(seqdf["source"].astype(str), seqdf["chain"].astype(str))]]
+    if args.all_structures:
+        sel = seqdf
+        print(f"clustering every chain: {len(sel)} "
+              f"from {sel['source'].nunique()} structures")
+    else:
+        matches = read(Path(args.matches))
+        keep = matches[matches["identity"] >= args.min_identity]
+        wanted = set(zip(keep["source"].astype(str), keep["chain"].astype(str)))
+        sel = seqdf[[(s, c) in wanted for s, c in
+                     zip(seqdf["source"].astype(str), seqdf["chain"].astype(str))]]
+        print(f"matched chains at identity >= {args.min_identity}: {len(sel)} "
+              f"from {sel['source'].nunique()} structures")
     sel = sel[sel["sequence"].astype(str).str.len() >= 20]
-    print(f"matched chains at identity >= {args.min_identity}: {len(sel)} "
-          f"from {sel['source'].nunique()} structures")
 
     seqs = {f"{r.source}_{r.chain}": str(r.sequence) for r in sel.itertuples()}
     if not seqs:

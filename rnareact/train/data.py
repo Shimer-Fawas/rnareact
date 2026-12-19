@@ -37,6 +37,7 @@ below are the table's own columns rather than an invented set.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -53,6 +54,41 @@ from ..model.heads import LW_CLASSES  # noqa: E402
 
 class IntegrityError(RuntimeError):
     """Raised when the tables disagree, rather than training on shifted targets."""
+
+
+_LW_SET = frozenset(LW_CLASSES)
+_LW_PREFIX = re.compile(r"^([ctCT])([WHSwhs])([WHSwhs])$")
+_LW_SUFFIX = re.compile(r"^([WHSwhs])([WHSwhs])([ctCT])$")
+
+
+def normalise_lw(value) -> str | None:
+    """Map a pair table's Leontis-Westhof label onto LW_CLASSES.
+
+    The curated tables write the orientation last ("WWc"); LW_CLASSES writes it
+    first ("cWW"). lw_index.get() returned None for every row of the real table
+    and the label was simply left at 0, so the LW head trained against an
+    all-"none" target for three runs and reported a loss of 0.0000 -- not a
+    collapse but a trivially solved task. Hence this, and the count that
+    load_structures now refuses to ignore. The edge pair is unordered: cHW and
+    cWH name the same family.
+    """
+    text = "" if value is None else str(value).strip()
+    if not text or text.upper() == "XXX":
+        return None
+    match = _LW_PREFIX.match(text)
+    if match:
+        orient, first, second = (match.group(1).lower(),
+                                 match.group(2).upper(), match.group(3).upper())
+    else:
+        match = _LW_SUFFIX.match(text)
+        if match is None:
+            return None
+        first, second, orient = (match.group(1).upper(), match.group(2).upper(),
+                                 match.group(3).lower())
+    for candidate in (f"{orient}{first}{second}", f"{orient}{second}{first}"):
+        if candidate in _LW_SET:
+            return candidate
+    return None
 
 
 def _chain_offsets(value, length: int, offset: int) -> dict[int, int]:
@@ -269,6 +305,8 @@ def load_structures(
     skipped = {"no_sequence": 0, "too_long": 0, "not_in_split": 0, "no_pairs": 0}
     total_placed = total_unplaced = 0
     total_positives = total_negatives = 0
+    total_typed = total_lw_labelled = 0
+    unmapped: dict[str, int] = {}
 
     for source, entry in pooled.items():
         if keep_sources is not None and source not in keep_sources:
@@ -301,11 +339,14 @@ def load_structures(
                 unplaced += 1
                 continue
             placed += 1
-            label = str(row.get("lw") or "").strip()
-            if label and label.upper() != "XXX":
-                cls = lw_index.get(label)
-                if cls is not None:
-                    lw_labels[i, j] = lw_labels[j, i] = cls
+            raw = str(row.get("lw") or "").strip()
+            if raw and raw.upper() != "XXX":
+                total_typed += 1
+                label = normalise_lw(raw)
+                if label is None:
+                    unmapped[raw] = unmapped.get(raw, 0) + 1
+                else:
+                    lw_labels[i, j] = lw_labels[j, i] = lw_index[label]
             lw_mask[i, j] = lw_mask[j, i] = True
             for atom_pair in atom_pairs:
                 value = row.get(atom_pair)
@@ -317,9 +358,15 @@ def load_structures(
                 distances[atom_pair][i, j] = distances[atom_pair][j, i] = value
                 masks[atom_pair][i, j] = masks[atom_pair][j, i] = True
 
+        # Counted before the negatives go in, and whatever the ratio: with
+        # lw_negative_ratio=0 (how run_eval loads the split) the old placement
+        # inside the branch below reported lw_positives as 0.
+        positives = int(lw_mask.sum() // 2)
+        total_positives += positives
+        total_lw_labelled += int((lw_labels != 0).sum() // 2)
+
         # Negatives for the LW head: positions that are not annotated pairs.
         if lw_negative_ratio > 0:
-            positives = int(lw_mask.sum() // 2)
             wanted = int(round(positives * lw_negative_ratio))
             if positives and wanted:
                 # hashlib, not hash(): Python randomises string hashing per
@@ -338,7 +385,6 @@ def load_structures(
                     lw_mask[ni, nj] = True
                     lw_mask[nj, ni] = True
                     total_negatives += int(take)
-            total_positives += positives
 
         total_placed += placed
         total_unplaced += unplaced
@@ -349,6 +395,22 @@ def load_structures(
             weight=weights.get(source, 1.0),
         ))
 
+    bad = sum(unmapped.values())
+    if total_typed and bad / total_typed > 0.01:
+        top = ", ".join(
+            f"{name!r} x{count:,}" for name, count in
+            sorted(unmapped.items(), key=lambda kv: -kv[1])[:6]
+        )
+        raise IntegrityError(
+            f"{bad:,} of {total_typed:,} typed LW labels ({bad / total_typed:.1%}) "
+            f"do not map onto LW_CLASSES, so the LW head would train against an "
+            f"all-'none' target and report a loss near zero while learning "
+            f"nothing. Most common: {top}. Expected forms like 'cWW' or 'WWc'."
+        )
+
+    report["lw_typed"] = total_typed
+    report["lw_labelled"] = total_lw_labelled
+    report["lw_unmapped"] = bad
     report["examples"] = len(examples)
     report["skipped"] = skipped
     report["pairs_placed"] = total_placed
