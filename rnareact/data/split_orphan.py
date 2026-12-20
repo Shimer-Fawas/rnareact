@@ -33,6 +33,51 @@ from pathlib import Path
 DEFAULT_THRESHOLD = 0.95
 
 
+def merge_families_by_structure(clusters) -> "dict[str, str]":
+    """One family per structure, merging the families of all of its chains.
+
+    The clustering runs per chain (4,096 chains over 2,152 structures), so a
+    structure can have chains in several families. dict(zip(source, family))
+    silently kept only the last chain's, which let a structure whose chain A
+    sits in a train family and whose chain B sits in a test family appear on
+    both sides -- exactly the leakage this split exists to prevent, in the
+    half of the dataset that is multi-chain.
+
+    Two chains of one structure make their families one family: a structure
+    cannot be split, so anything homologous to any of its chains has to travel
+    with it. Transitively, via union-find, because the merge chains: if
+    structure X joins families F1 and F2, and structure Y joins F2 and F3,
+    then F1, F2 and F3 are one group and X and Y cannot be separated.
+    """
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            # Smaller label wins, so the merged name is deterministic.
+            lo, hi = sorted((ra, rb))
+            parent[hi] = lo
+
+    by_source: dict[str, list[str]] = {}
+    for source, family in zip(clusters["source"].astype(str),
+                              clusters["family"].astype(str)):
+        by_source.setdefault(source, []).append(family)
+        find(family)
+    for families in by_source.values():
+        first = families[0]
+        for other in families[1:]:
+            union(first, other)
+
+    return {source: find(families[0]) for source, families in by_source.items()}
+
+
 def _read(p: Path):
     import pandas as pd
     if not p.exists():
@@ -132,8 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     if not len(clusters):
         have = sorted(_read(Path(args.clusters))["threshold"].unique())
         sys.exit(f"no rows at threshold {args.threshold}; available: {have}")
-    fam_of = dict(zip(clusters["source"].astype(str),
-                      clusters["family"].astype(str)))
+    fam_of = merge_families_by_structure(clusters)
 
     pairs = _read(Path(args.pairs))
     nc = non_canonical_by_structure(pairs)

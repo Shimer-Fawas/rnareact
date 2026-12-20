@@ -112,6 +112,62 @@ def cluster_greedy(seqs: dict[str, str], threshold: float) -> dict[str, str]:
     return assignment
 
 
+def check_monotone(assignments: dict, *, strict: bool = True) -> None:
+    """Family counts must not rise as the identity threshold falls.
+
+    Clustering at a looser identity can only merge more sequences, so the
+    family count is non-increasing in the threshold. The real table broke this
+    -- 1,009 families at 95%, 979 at 90%, then 1,197 at 80% -- which means one
+    of those passes missed merges it should have made. A split built on it
+    would call homologous chains unrelated and report the leakage it was built
+    to remove, so this refuses rather than writing a quietly wrong split.
+
+    The diagnostic names chains that share a family at a stricter threshold
+    and lose it at a looser one, which cannot happen under correct clustering
+    and points straight at the offending pass.
+    """
+    ordered = sorted(assignments, reverse=True)       # strictest first
+    counts = {t: len(set(assignments[t].values())) for t in ordered}
+    print("\n-- family counts by threshold (must not rise as identity falls)")
+    for t in ordered:
+        print(f"   {t:.0%}: {counts[t]}")
+
+    problems = []
+    for tighter, looser in zip(ordered, ordered[1:]):
+        if counts[looser] > counts[tighter]:
+            problems.append((tighter, looser))
+
+    if not problems:
+        print("   monotone: ok")
+        return
+
+    for tighter, looser in problems:
+        print(f"\n   !! {looser:.0%} has {counts[looser]} families against "
+              f"{counts[tighter]} at {tighter:.0%}", file=sys.stderr)
+        tight_groups: dict[str, list[str]] = {}
+        for name, rep in assignments[tighter].items():
+            tight_groups.setdefault(rep, []).append(name)
+        loose = assignments[looser]
+        shown = 0
+        for members in tight_groups.values():
+            if len(members) < 2 or shown >= 3:
+                continue
+            reps = {loose.get(m) for m in members}
+            if len(reps) > 1:
+                print(f"      together at {tighter:.0%}, split at {looser:.0%}: "
+                      f"{', '.join(members[:4])}", file=sys.stderr)
+                shown += 1
+        if not shown:
+            print("      no group splits: the extra families are new "
+                  "singletons, so the looser pass found fewer alignments, "
+                  "not different ones.", file=sys.stderr)
+
+    if strict:
+        sys.exit("non-monotone clustering; refusing to write a split that "
+                 "rests on it. Use --allow-non-monotone to override, or "
+                 "split on a threshold whose pass is self-consistent.")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -120,6 +176,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pairs", default="data/pairs_curated.parquet")
     ap.add_argument("--min-identity", type=float, default=0.98)
     ap.add_argument("--out", default="data/match_clusters.parquet")
+    ap.add_argument("--allow-non-monotone", action="store_true",
+                    help="write the assignments even when the family count "
+                         "rises as the identity threshold falls, which means "
+                         "a clustering pass missed merges")
     ap.add_argument("--all-structures", action="store_true",
                     help="cluster every chain in --sequences, not only the "
                          "RMDB-matched ones. The matched subset is 186 of "
@@ -152,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"clusterer: {'cd-hit-est' if have_cdhit else 'greedy (cd-hit-est not on PATH)'}")
 
     rows = []
+    assignments: dict[float, dict] = {}
     for t in THRESHOLDS:
         try:
             assign = cluster_cdhit(seqs, t) if have_cdhit else cluster_greedy(seqs, t)
@@ -167,9 +228,12 @@ def main(argv: list[str] | None = None) -> int:
         print("   biggest families:")
         for rep, n in sizes.head(6).items():
             print(f"     {rep:<24} {n}")
+        assignments[t] = assign
         for name, rep in assign.items():
             rows.append({"threshold": t, "chain_key": name,
                          "source": name.rsplit("_", 1)[0], "family": rep})
+
+    check_monotone(assignments, strict=not args.allow_non_monotone)
 
     out = pd.DataFrame(rows)
     p = Path(args.out)

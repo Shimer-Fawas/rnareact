@@ -530,6 +530,32 @@ class TestLeontisWesthofLabelsSurviveTheTable:
                 max_len=64, atom_pairs=("P_P",), lw_negative_ratio=0.0,
             )
 
+    def test_barnaba_canonical_labels_become_cis_ww(self, tmp_path):
+        """WCc and GUc assert canonicality on top of the cis-WW family.
+
+        They were 15,015 of 23,294 typed labels in the real table -- 64.5% --
+        so dropping them leaves the head with almost no canonical signal.
+        """
+        pytest.importorskip("pandas")
+        pd = pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        from rnareact.model.heads import LW_CLASSES
+        cww = LW_CLASSES.index("cWW")
+        for label in ("WCc", "GUc"):
+            folder = tmp_path / label
+            folder.mkdir()
+            paths = write_tables(folder, structures=4, length=20)
+            frame = pd.read_parquet(paths["pairs_curated"])
+            frame["lw"] = label
+            frame.to_parquet(paths["pairs_curated"], index=False)
+            examples, report = load_structures(
+                paths["chain_sequences"], paths["pairs_curated"], None,
+                max_len=64, atom_pairs=("P_P",), lw_negative_ratio=0.0,
+            )
+            assert report["lw_unmapped"] == 0, label
+            assert report["lw_labelled"] == report["lw_positives"] > 0, label
+            assert set(np.unique(examples[0].lw_labels)) <= {0, cww}, label
+
     def test_untyped_pairs_are_not_counted_as_a_mismatch(self, tmp_path):
         pytest.importorskip("pandas")
         pd = pytest.importorskip("pandas")

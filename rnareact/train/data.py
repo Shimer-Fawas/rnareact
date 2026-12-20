@@ -49,6 +49,7 @@ from .dataset import StructureExample, tokenize
 TABLE_ATOM_PAIRS: tuple[str, ...] = ("P_P", "C1p_C1p", "N_N", "O3p_C2p", "O3p_OP2")
 
 #: Leontis-Westhof classes, index 0 meaning "no pair". Matches model.heads.
+from ..eval.metrics import ANY_CIS_WW  # noqa: E402
 from ..model.heads import LW_CLASSES  # noqa: E402
 
 
@@ -64,17 +65,24 @@ _LW_SUFFIX = re.compile(r"^([WHSwhs])([WHSwhs])([ctCT])$")
 def normalise_lw(value) -> str | None:
     """Map a pair table's Leontis-Westhof label onto LW_CLASSES.
 
-    The curated tables write the orientation last ("WWc"); LW_CLASSES writes it
-    first ("cWW"). lw_index.get() returned None for every row of the real table
-    and the label was simply left at 0, so the LW head trained against an
-    all-"none" target for three runs and reported a loss of 0.0000 -- not a
-    collapse but a trivially solved task. Hence this, and the count that
-    load_structures now refuses to ignore. The edge pair is unordered: cHW and
-    cWH name the same family.
+    Three vocabularies reach this column. DSSR writes the family with the
+    orientation first ("cWW"); Barnaba writes it last ("WWc") and additionally
+    promotes a cis-WW pair to "WCc" or "GUc" when it clears an H-bond
+    threshold. LW_CLASSES holds only the first spelling, lw_index.get()
+    returned None for every row of the real table, and the label was simply
+    left at 0 -- so the LW head trained against an all-"none" target for three
+    runs and reported a loss of 0.0000: not a collapse but a trivially solved
+    task.
+
+    ANY_CIS_WW is reused from rnareact.eval.metrics rather than restated here,
+    so the training target and the scored reference cannot drift apart. The
+    edge pair is unordered: cHW and cWH name the same family.
     """
     text = "" if value is None else str(value).strip()
     if not text or text.upper() == "XXX":
         return None
+    if text in ANY_CIS_WW:
+        return "cWW"       # WCc, GUc, WW, wobble: all cis Watson-Crick/Watson-Crick
     match = _LW_PREFIX.match(text)
     if match:
         orient, first, second = (match.group(1).lower(),
