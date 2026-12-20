@@ -7,7 +7,11 @@
 # Analysis outputs, likewise reproducible.
 /results/
 *.partial.parquet
-*.annotator.log
+
+# Run logs. train.log was committed once, and every machine then appends to the
+# same file, so `git pull` on any box that has trained aborts rather than
+# clobber it. Untrack it with: git rm --cached train.log
+*.log
 
 # Environments and caches
 __pycache__/
