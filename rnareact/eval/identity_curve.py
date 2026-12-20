@@ -28,8 +28,17 @@ import sys
 import tempfile
 from pathlib import Path
 
-#: Descending, because a sequence is assigned the highest threshold it matches.
-IDENTITY_LADDER = (0.95, 0.90, 0.85, 0.80, 0.75, 0.70, 0.65, 0.60)
+#: Continuous identity is binned on these edges. The split clusters at 90%, so
+#: every scored structure is already below that -- the informative range is the
+#: one below 80%, which is exactly where cd-hit-est refuses to run ("invalid
+#: clstr threshold, should >=0.8"). BLAST reaches it, so it is preferred and
+#: cd-hit is only a clamped fallback.
+BIN_EDGES = (0.30, 0.50, 0.60, 0.70, 0.80, 0.90)
+BIN_LABELS = ("<30%", "30-50%", "50-60%", "60-70%", "70-80%", "80-90%", ">=90%")
+
+#: cd-hit-est will not go below this, whatever word size you give it.
+CDHIT_FLOOR = 0.80
+CDHIT_LADDER = (0.95, 0.90, 0.85, 0.80)
 
 #: cd-hit-est's documented word sizes by identity band.
 _WORD_SIZES = ((0.95, 10), (0.90, 8), (0.88, 7), (0.85, 6), (0.80, 5), (0.0, 4))
@@ -40,6 +49,14 @@ def word_size(threshold: float) -> int:
         if threshold >= floor:
             return n
     return 4
+
+
+def bin_label(identity: float) -> str:
+    """Label for a continuous identity in [0, 1]."""
+    for edge, label in zip(BIN_EDGES, BIN_LABELS):
+        if identity < edge:
+            return label
+    return BIN_LABELS[-1]
 
 
 def _write_fasta(path: Path, seqs: dict[str, str]) -> None:
@@ -55,12 +72,10 @@ def matches_at(train: dict[str, str], test: dict[str, str],
     cd-hit-est-2d clusters the second set against the first, so a test chain
     appears as a member of a train chain's cluster exactly when it matches.
     """
+    if threshold < CDHIT_FLOOR:
+        raise ValueError(f"cd-hit-est will not run below {CDHIT_FLOOR:.0%}")
     if shutil.which("cd-hit-est-2d") is None:
-        raise RuntimeError(
-            "cd-hit-est-2d is not on PATH. It ships with the cd-hit suite "
-            "(conda install -c bioconda cd-hit); without it this curve cannot "
-            "be computed, and a Python fallback would take hours."
-        )
+        raise RuntimeError("cd-hit-est-2d is not on PATH")
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         _write_fasta(d / "train.fa", train)
@@ -79,24 +94,83 @@ def matches_at(train: dict[str, str], test: dict[str, str],
             if line.startswith(">Cluster") or ">" not in line:
                 continue
             name = line.split(">", 1)[1].split("...")[0]
-            # A db2 member is any entry that is not the db1 representative.
             if not line.rstrip().endswith("*") and name in test:
                 hit.add(name)
         return hit
 
 
-def nearest_identity(train: dict[str, str], test: dict[str, str],
-                     ladder=IDENTITY_LADDER) -> dict[str, float]:
-    """name -> the highest ladder threshold it matches, or 0.0 for none."""
+def cdhit_identity(train: dict[str, str], test: dict[str, str]) -> dict[str, float]:
+    """Coarse identity from the cd-hit ladder; everything under 80% reads 0."""
     out = {name: 0.0 for name in test}
     remaining = dict(test)
-    for threshold in ladder:
+    for threshold in CDHIT_LADDER:
         if not remaining:
             break
         for name in matches_at(train, remaining, threshold):
             out[name] = threshold
         remaining = {k: v for k, v in remaining.items() if out[k] == 0.0}
     return out
+
+
+def blast_identity(train: dict[str, str], test: dict[str, str]) -> dict[str, float]:
+    """Max identity of each test sequence to any training sequence, 0 to 1.
+
+    Identity is counted over the whole query (nident / qlen), not over the
+    aligned stretch: blastn's own pident would call a 20-nt exact match inside
+    a 300-nt chain "100% identical", which would put unrelated structures in
+    the top bin. Multiple HSPs are not summed, so a match split across two
+    alignments is understated -- conservative in the direction that matters,
+    since it can only flatten the curve, never manufacture a slope.
+
+    U is written as T because blastn expects DNA.
+    """
+    for exe in ("makeblastdb", "blastn"):
+        if shutil.which(exe) is None:
+            raise RuntimeError(f"{exe} is not on PATH")
+    dna = lambda s: s.upper().replace("U", "T")  # noqa: E731
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        _write_fasta(d / "train.fa", {k: dna(v) for k, v in train.items()})
+        _write_fasta(d / "test.fa", {k: dna(v) for k, v in test.items()})
+        make = subprocess.run(
+            ["makeblastdb", "-in", str(d / "train.fa"), "-dbtype", "nucl",
+             "-out", str(d / "traindb")], capture_output=True, text=True)
+        if make.returncode != 0:
+            raise RuntimeError(f"makeblastdb failed: {make.stderr.strip()[:300]}")
+        proc = subprocess.run(
+            ["blastn", "-query", str(d / "test.fa"), "-db", str(d / "traindb"),
+             "-outfmt", "6 qseqid sseqid nident qlen", "-evalue", "10",
+             "-word_size", "7", "-dust", "no", "-max_target_seqs", "20",
+             "-num_threads", "4"],
+            capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"blastn failed: {proc.stderr.strip()[:300]}")
+        out = {name: 0.0 for name in test}
+        for line in proc.stdout.splitlines():
+            fields = line.split("\t")
+            if len(fields) < 4:
+                continue
+            query, _, nident, qlen = fields[0], fields[1], fields[2], fields[3]
+            if query not in out or not qlen or int(qlen) == 0:
+                continue
+            out[query] = max(out[query], int(nident) / int(qlen))
+        return out
+
+
+def nearest_identity(train: dict[str, str], test: dict[str, str],
+                     method: str = "auto") -> dict[str, float]:
+    """name -> max sequence identity to the training set, 0 to 1."""
+    if method in ("auto", "blast"):
+        try:
+            return blast_identity(train, test)
+        except RuntimeError:
+            if method == "blast":
+                raise
+            print("[identity] BLAST not available; falling back to the cd-hit "
+                  "ladder, which cannot resolve below 80%. Install it with "
+                  "`conda install -c bioconda blast` for the full curve.",
+                  file=sys.stderr)
+    return cdhit_identity(train, test)
 
 
 def by_structure(chain_identity: dict[str, float]) -> dict[str, float]:
@@ -110,12 +184,6 @@ def by_structure(chain_identity: dict[str, float]) -> dict[str, float]:
         source = key.rsplit("_", 1)[0]
         out[source] = max(out.get(source, 0.0), value)
     return out
-
-
-def bin_label(identity: float) -> str:
-    if identity <= 0.0:
-        return "<60%"
-    return f"{identity:.0%}"
 
 
 def join_metrics(per_structure: list[dict], identity: dict[str, float],
@@ -162,8 +230,7 @@ def aggregate_bins(rows: list[dict]) -> list[dict]:
         return [v for v in values if v is not None and np.isfinite(v)]
 
     out = []
-    order = ["<60%"] + [f"{t:.0%}" for t in sorted(IDENTITY_LADDER)]
-    for label in order:
+    for label in BIN_LABELS:
         members = groups.get(label)
         if not members:
             continue
@@ -271,6 +338,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="the run_eval --out JSON for the held-out part")
     p.add_argument("--train-part", default="train")
     p.add_argument("--atom-pair", default="C1p_C1p")
+    p.add_argument("--method", choices=["auto", "blast", "cdhit"],
+                   default="auto")
     p.add_argument("--out", type=Path, default=Path("results/identity_curve"))
     return p.parse_args(argv)
 
@@ -297,7 +366,7 @@ def main(argv=None) -> int:
     print(f"[identity] {len(train)} training chains, {len(test)} scored chains",
           flush=True)
 
-    chain_identity = nearest_identity(train, test)
+    chain_identity = nearest_identity(train, test, method=args.method)
     identity = by_structure(chain_identity)
     rows = join_metrics(per_structure, identity, atom_pair=args.atom_pair)
     summary = aggregate_bins(rows)

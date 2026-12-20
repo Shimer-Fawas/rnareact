@@ -29,9 +29,14 @@ class TestIdentityPerStructure:
     def test_an_unmatched_structure_is_zero_not_missing(self):
         assert by_structure({"2XYZ_A": 0.0}) == {"2XYZ": 0.0}
 
-    def test_the_unmatched_bin_is_labelled_not_numeric(self):
-        assert bin_label(0.0) == "<60%"
-        assert bin_label(0.9) == "90%"
+    def test_bins_are_continuous_and_cover_the_low_range(self):
+        """The split cuts at 90%, so the informative range is below 80% --
+        exactly where cd-hit-est refuses to run."""
+        assert bin_label(0.0) == "<30%"
+        assert bin_label(0.29) == "<30%"
+        assert bin_label(0.30) == "30-50%"
+        assert bin_label(0.85) == "80-90%"
+        assert bin_label(0.95) == ">=90%"
 
     def test_word_sizes_follow_cd_hits_bands(self):
         assert [word_size(t) for t in (0.95, 0.90, 0.85, 0.80, 0.70)] \
@@ -74,7 +79,8 @@ class TestJoinAndAggregate:
              self._entry("C", 0.5, 0.1, 1, 1, 1)],
             {"A": 0.95, "B": 0.0, "C": 0.75},
         )
-        assert [r["bin"] for r in aggregate_bins(rows)] == ["<60%", "75%", "95%"]
+        assert [r["bin"] for r in aggregate_bins(rows)] == [
+            "<30%", "70-80%", ">=90%"]
 
     def test_every_bin_reports_its_structure_count(self):
         """A bin of three structures must not read as a trend."""
@@ -88,6 +94,15 @@ class TestJoinAndAggregate:
             {"A": 0.9, "B": 0.9},
         )
         assert aggregate_bins(rows)[0]["r2_median"] == pytest.approx(0.6)
+
+
+class TestCdHitFloor:
+    def test_cdhit_refuses_below_its_own_limit(self):
+        """cd-hit-est halts with 'invalid clstr threshold, should >=0.8', so
+        asking for 75% there silently cost a whole run."""
+        from rnareact.eval.identity_curve import matches_at
+        with pytest.raises(ValueError, match="will not run below"):
+            matches_at({"a": "ACGU" * 10}, {"b": "ACGU" * 10}, 0.75)
 
 
 class TestScoredStructuresMustBeUnseen:
