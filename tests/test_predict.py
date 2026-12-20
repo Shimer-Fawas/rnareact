@@ -11,7 +11,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from rnareact.eval.metrics import BasePair
+from rnareact.eval.metrics import BasePair, inf_by_class
 from rnareact.eval.predict import (
     aggregate,
     annotated_pairs,
@@ -182,7 +182,10 @@ class TestAggregate:
             "pairs": {name: {"reference": ref, "predicted": predicted, "hits": hits,
                              "precision": 0.0, "recall": 0.0, "f1": 0.0}
                       for name in ("canonical", "non_canonical", "all")},
-            "inf": {"all": 0.5, "wc": 0.9, "nwc": inf_nwc},
+            # The keys inf_by_class actually writes. This fixture used to
+            # spell them "all"/"wc"/"nwc" -- the names aggregate was reading --
+            # so it passed while the real pipeline reported nan over n = 0.
+            "inf": {"inf_all": 0.5, "inf_wc": 0.9, "inf_nwc": inf_nwc},
             "distances": {"P_P": {"n": n, "mae": mae, "r2": r2}},
         }
 
@@ -214,3 +217,41 @@ class TestAggregate:
         ])
         assert pooled["inf_n"]["nwc"] == 1
         assert pooled["inf_median"]["nwc"] == pytest.approx(0.4)
+
+
+class TestInfSurvivesAggregation:
+    """aggregate() read "all"/"wc"/"nwc"; inf_by_class writes inf_all/inf_wc/
+    inf_nwc. Every lookup missed, .get(..., nan) dropped it, and INF-nwc came
+    back nan over n = 0 while the reference held thousands of pairs."""
+
+    def _structure(self, reference, model):
+        return {
+            "source": "1ABC", "length": 20,
+            "pairs": family_counts(reference, model),
+            "inf": inf_by_class(reference, model),
+            "distances": {},
+        }
+
+    def test_aggregate_reports_finite_inf(self):
+        reference = [BasePair(i=0, j=9, lw="cWW", bases=("G", "C")),
+                     BasePair(i=2, j=7, lw="tHS", bases=("A", "G"))]
+        model = list(reference)
+        pooled = aggregate([self._structure(reference, model)])
+        assert pooled["inf_n"]["nwc"] == 1, "the non-canonical pair was dropped"
+        assert pooled["inf_median"]["nwc"] == pytest.approx(1.0)
+        assert pooled["inf_median"]["wc"] == pytest.approx(1.0)
+
+    def test_the_key_names_match_inf_by_class(self):
+        reference = [BasePair(i=0, j=9, lw="tHS", bases=("A", "G"))]
+        produced = inf_by_class(reference, reference)
+        for name in ("all", "wc", "nwc"):
+            assert f"inf_{name}" in produced, (
+                f"aggregate() looks up inf_{name}; inf_by_class must write it"
+            )
+
+    def test_a_missed_non_canonical_pair_scores_zero_not_nan(self):
+        reference = [BasePair(i=0, j=9, lw="tHS", bases=("A", "G"))]
+        model = [BasePair(i=1, j=8, lw="tHS", bases=("A", "G"))]
+        pooled = aggregate([self._structure(reference, model)])
+        assert pooled["inf_n"]["nwc"] == 1
+        assert pooled["inf_median"]["nwc"] == 0.0

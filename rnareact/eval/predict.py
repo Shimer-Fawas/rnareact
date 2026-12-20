@@ -171,9 +171,15 @@ def aggregate(per_structure: list[dict]) -> dict:
                    if precision and recall else 0.0),
         }
 
-    infs = {key: [s["inf"][key] for s in per_structure
-                  if np.isfinite(s["inf"].get(key, float("nan")))]
-            for key in ("all", "wc", "nwc")}
+    # inf_by_class returns inf_all / inf_wc / inf_nwc. Reading "all" / "wc" /
+    # "nwc" here found nothing, and the .get(..., nan) below turned every miss
+    # into a dropped value rather than a KeyError, so INF-nwc -- the project's
+    # primary endpoint -- reported nan over n = 0 on a run that had 2,772
+    # reference non-canonical pairs. The names are pinned by a test.
+    infs = {name: [s["inf"][key] for s in per_structure
+                   if np.isfinite(s["inf"].get(key, float("nan")))]
+            for name, key in (("all", "inf_all"), ("wc", "inf_wc"),
+                              ("nwc", "inf_nwc"))}
     pooled["inf_median"] = {k: float(np.median(v)) if v else float("nan")
                             for k, v in infs.items()}
     pooled["inf_n"] = {k: len(v) for k, v in infs.items()}
