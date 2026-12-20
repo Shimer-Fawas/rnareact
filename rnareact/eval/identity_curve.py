@@ -146,20 +146,35 @@ def blast_identity(train: dict[str, str], test: dict[str, str]) -> dict[str, flo
         if proc.returncode != 0:
             raise RuntimeError(f"blastn failed: {proc.stderr.strip()[:300]}")
         out = {name: 0.0 for name in test}
+        detail: dict[str, dict] = {
+            name: {"subject": "", "nident": 0, "qlen": len(seq)}
+            for name, seq in test.items()
+        }
         for line in proc.stdout.splitlines():
             fields = line.split("\t")
             if len(fields) < 4:
                 continue
-            query, _, nident, qlen = fields[0], fields[1], fields[2], fields[3]
+            query, subject, nident, qlen = fields[:4]
             if query not in out or not qlen or int(qlen) == 0:
                 continue
-            out[query] = max(out[query], int(nident) / int(qlen))
-        return out
+            identity = int(nident) / int(qlen)
+            if identity > out[query]:
+                out[query] = identity
+                detail[query] = {"subject": subject, "nident": int(nident),
+                                 "qlen": int(qlen)}
+        return out, detail
 
 
 def nearest_identity(train: dict[str, str], test: dict[str, str],
-                     method: str = "auto") -> dict[str, float]:
-    """name -> max sequence identity to the training set, 0 to 1."""
+                     method: str = "auto"):
+    """(identity, detail): max identity to training per chain, 0 to 1.
+
+    detail carries the matched training chain and the query length, so a
+    structure placed in the top bin can be audited: by_structure takes the max
+    over a structure's chains, and for a 20-nt chain an 18/20 match somewhere
+    in a thousand training chains is not unlikely by chance. A top-bin match on
+    a long chain is homology; one on a short chain may be coincidence.
+    """
     if method in ("auto", "blast"):
         try:
             return blast_identity(train, test)
@@ -170,7 +185,9 @@ def nearest_identity(train: dict[str, str], test: dict[str, str],
                   "ladder, which cannot resolve below 80%. Install it with "
                   "`conda install -c bioconda blast` for the full curve.",
                   file=sys.stderr)
-    return cdhit_identity(train, test)
+    coarse = cdhit_identity(train, test)
+    return coarse, {name: {"subject": "", "nident": 0, "qlen": len(seq)}
+                    for name, seq in test.items()}
 
 
 def by_structure(chain_identity: dict[str, float]) -> dict[str, float]:
@@ -340,6 +357,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--atom-pair", default="C1p_C1p")
     p.add_argument("--method", choices=["auto", "blast", "cdhit"],
                    default="auto")
+    p.add_argument("--leak-threshold", type=float, default=0.90,
+                   help="structures at or above this identity to training are "
+                        "treated as leaked through the split and reported "
+                        "separately")
     p.add_argument("--out", type=Path, default=Path("results/identity_curve"))
     return p.parse_args(argv)
 
@@ -366,7 +387,8 @@ def main(argv=None) -> int:
     print(f"[identity] {len(train)} training chains, {len(test)} scored chains",
           flush=True)
 
-    chain_identity = nearest_identity(train, test, method=args.method)
+    chain_identity, detail = nearest_identity(train, test,
+                                             method=args.method)
     identity = by_structure(chain_identity)
     rows = join_metrics(per_structure, identity, atom_pair=args.atom_pair)
     summary = aggregate_bins(rows)
@@ -375,6 +397,14 @@ def main(argv=None) -> int:
     pd.DataFrame(rows).to_csv(args.out.with_suffix(".per_structure.csv"),
                               index=False)
     pd.DataFrame(summary).to_csv(args.out.with_suffix(".bins.csv"), index=False)
+    pd.DataFrame([
+        {"chain": name, "identity": value,
+         "matched_training_chain": detail[name]["subject"],
+         "identical_bases": detail[name]["nident"],
+         "chain_length": detail[name]["qlen"]}
+        for name, value in sorted(chain_identity.items(),
+                                  key=lambda kv: -kv[1])
+    ]).to_csv(args.out.with_suffix(".per_chain.csv"), index=False)
 
     print(f"\n{'bin':>6} {'n':>5} {'R2':>7} {'MAE':>6} {'INF-nwc':>8} "
           f"{'nwc F1':>7} {'nwc ref':>8}")
@@ -382,6 +412,19 @@ def main(argv=None) -> int:
         print(f"{row['bin']:>6} {row['structures']:>5} {row['r2_median']:>7.3f} "
               f"{row['mae_median']:>6.2f} {row['inf_nwc_median']:>8.3f} "
               f"{row['nwc_f1']:>7.3f} {row['nwc_reference']:>8,}")
+
+    clean = [r for r in rows if r["identity"] < args.leak_threshold]
+    ref = sum(r["nwc_reference"] for r in clean)
+    pred = sum(r["nwc_predicted"] for r in clean)
+    hits = sum(r["nwc_hits"] for r in clean)
+    precision = hits / pred if pred else 0.0
+    recall = hits / ref if ref else 0.0
+    f1 = (2 * precision * recall / (precision + recall)
+          if precision and recall else 0.0)
+    print(f"\nbelow {args.leak_threshold:.0%} identity to training "
+          f"({len(clean)} of {len(rows)} structures): non-canonical "
+          f"ref {ref:,} pred {pred:,} hit {hits:,} "
+          f"P {precision:.3f} R {recall:.3f} F1 {f1:.3f}")
 
     figure = args.out.with_suffix(".png")
     draw(summary, figure, checkpoint=Path(payload.get("checkpoint", "?")).name)
