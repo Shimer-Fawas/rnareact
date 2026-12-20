@@ -571,3 +571,34 @@ class TestLeontisWesthofLabelsSurviveTheTable:
         assert report["lw_typed"] == 0 and report["lw_unmapped"] == 0
         assert report["lw_positives"] > 0      # still annotated pairs
         assert all(int((e.lw_labels != 0).sum()) == 0 for e in examples)
+
+
+class TestEvalScoresTheStructuralSplit:
+    """run_eval passed None for splits, so --holdout cut a hash slice of every
+    structure -- including the ones the structural split had trained on."""
+
+    def test_the_split_part_reaches_the_loader(self, tmp_path, monkeypatch):
+        pytest.importorskip("pandas")
+        pytest.importorskip("pyarrow")
+        from rnareact.eval import run_eval
+
+        paths = write_tables(tmp_path, structures=6, length=20)
+        ckpt = tmp_path / "ck.pt"
+        torch.save({"config": {"arm": "a_baseline"}, "state": {"step": 1}}, ckpt)
+        seen = {}
+
+        def fake_load(chains, pairs, splits, **kw):
+            seen["splits"] = splits
+            seen["part"] = kw.get("part")
+            raise SystemExit("stop before the model is built")
+
+        monkeypatch.setattr(run_eval, "load_structures", fake_load)
+        with pytest.raises(SystemExit):
+            run_eval.main([
+                "--checkpoint", str(ckpt),
+                "--chains", str(paths["chain_sequences"]),
+                "--pairs", str(paths["pairs_curated"]),
+                "--splits", str(paths["splits"]), "--part", "test",
+            ])
+        assert str(seen["splits"]) == str(paths["splits"])
+        assert seen["part"] == "test"

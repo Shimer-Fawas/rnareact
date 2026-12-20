@@ -46,6 +46,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--rinalmo-ckpt", type=Path,
                         default=Path("pretrained/rinalmo_giga_pretrained.pt"))
     parser.add_argument("--max-len", type=int, default=128)
+    parser.add_argument("--splits", type=Path, default=None,
+                        help="the split table the model was trained against. "
+                             "Without it the holdout below is a hash slice "
+                             "that OVERLAPS a structural training set, so "
+                             "trained-on structures get scored as held out.")
+    parser.add_argument("--part", default="test",
+                        help="which part of --splits to score (test or val)")
     parser.add_argument("--holdout", type=float, default=0.1)
     parser.add_argument("--min-separation", type=int, default=4)
     parser.add_argument("--threshold", type=float, default=0.5)
@@ -112,11 +119,24 @@ def main(argv=None) -> int:
     bin_ranges = fit_bin_ranges_from_table(pd.read_parquet(args.pairs))
     atom_pairs = tuple(bin_ranges)
 
-    examples, report = load_structures(
-        args.chains, args.pairs, None, max_len=args.max_len,
-        atom_pairs=atom_pairs, holdout=args.holdout, holdout_invert=True,
-        lw_negative_ratio=0.0,   # scoring runs over the whole triangle
-    )
+    if args.splits is None:
+        print("[eval] WARNING: no --splits given, so the held-out set is a "
+              "hash slice of every structure. If the checkpoint was trained "
+              "against a structural split, this scores structures it was "
+              "trained on and the numbers are meaningless.", flush=True)
+        examples, report = load_structures(
+            args.chains, args.pairs, None, max_len=args.max_len,
+            atom_pairs=atom_pairs, holdout=args.holdout, holdout_invert=True,
+            lw_negative_ratio=0.0,   # scoring runs over the whole triangle
+        )
+    else:
+        examples, report = load_structures(
+            args.chains, args.pairs, args.splits, part=args.part,
+            max_len=args.max_len, atom_pairs=atom_pairs,
+            lw_negative_ratio=0.0,   # scoring runs over the whole triangle
+        )
+        print(f"[eval] scoring the {args.part!r} part of {args.splits}",
+              flush=True)
     if args.limit:
         examples = examples[: args.limit]
     print(f"[eval] {len(examples)} held-out structures "
