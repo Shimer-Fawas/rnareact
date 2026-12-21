@@ -38,6 +38,82 @@ protocol and reported in-sample R^2. It refutes the stronger claim this project
 needed, and the binding constraint is the intersection of the two archives --
 9 molecules -- not any modelling choice.
 
+## Result 2: the split itself leaks, and the model has no non-canonical ability without it
+
+The first result bounds the reactivity question. This one is about the
+benchmark, it needed no reactivity data, and it replicates across two
+architectures.
+
+Training the pair and distance heads on RhoFold+'s trunk over 533 structures
+(766 in the train part, less 233 above `--max-len 256`) and scoring the
+held-out part gives non-canonical F1 = 0.070 and a median INF-nwc of 0.000.
+Stratifying those 409 held-out structures by their maximum BLAST identity to
+any training structure shows where the 0.070 comes from:
+
+| identity to training | structures | C1'-C1' R^2 | INF-nwc | non-canonical F1 |
+|---|---|---|---|---|
+| <30%   | 202 | 0.353 | 0.000 | 0.026 |
+| 30-50% | 110 | 0.227 | 0.000 | 0.094 |
+| 50-60% |  42 | 0.464 | 0.000 | 0.096 |
+| 60-70% |   9 | 0.309 | 0.000 | 0.069 |
+| 70-80% |  18 | 0.243 | 0.000 | 0.082 |
+| 80-90% |  28 | 0.684 | 0.283 | 0.379 |
+
+The 80-90% band is the only bin with any non-canonical capability at all. It
+holds 157 of 2,978 reference pairs (5.3%) and supplies 55 of 182 hits (30%),
+and four crystal forms of one 161-nt molecule give 38 of those 55.
+
+**The first split was worse.** Built the way the field builds them -- cd-hit-est
+at 90% identity -- it left 90 of 414 held-out structures (22%) with a BLAST
+match at 90% or above, and those carried 251 of 313 hits: four fifths of the
+measured performance from a fifth of the reference pairs. 84 of the 148 offending
+chains matched a training chain of the *same length* with every base identical.
+Three over-crystallised oligos, the bacterial 16S A-site construct among them,
+absorbed 81 of them.
+
+Rebuilding on query-coverage identity (`scripts/cluster_blast.py`) leaves 0 of
+667 test chains at or above 90%, worst case 0.8816. It also collapses the
+dataset: 979 chain families under cd-hit at 90% become 561 under BLAST, and 779
+structure families become 514. The standard control overstates this dataset's
+independent diversity by 74%.
+
+**Replication.** Swapping RNA-FM for RiNALMo-giga (650M parameters, frozen)
+gives F1 0.044, `<30%` F1 0.017, and INF-nwc 0.000 in every bin below 80% --
+the same floor, and again the 80-90% band is the only nonzero one. Note that
+arm E is *not* a clean RiNALMo-vs-RNA-FM comparison: resizing
+`rna_fm_reduction` from Linear(896, 256) to Linear(1408, 256) means that layer
+cannot inherit pretrained weights, and it is zero-initialised (see
+`rnareact/model/language_model.py`), so arm E also starts with no language-model
+contribution and learns the projection from scratch. Default-initialising it
+instead put random values into a pretrained trunk: chance-level loss, gradient
+norms at 1e12, non-finite by step 20.
+
+**Not zero, just useless.** At `<30%` identity the model lands 38 hits against
+2.4 expected by chance given the same prediction counts and candidate pairs --
+15.9x enrichment, about 23 Poisson sigma. There is real non-canonical signal on
+unrelated RNAs; F1 0.026 is what it is worth.
+
+Reproduce with:
+
+    python scripts/cluster_blast.py --sequences data/chain_sequences.parquet \
+        --threshold 0.9 --out data/structure_clusters_blast.parquet
+    python -m rnareact.data.split_orphan --clusters data/structure_clusters_blast.parquet \
+        --threshold 0.9 --mode grouped --out data/splits_blast.parquet
+    python -m rnareact.train.entry --arm a_baseline \
+        --chains data/chain_sequences.parquet --pairs data/pairs_curated.parquet \
+        --splits data/splits_blast.parquet --epochs 30 --max-len 256 --out runs/blast
+    python -m rnareact.eval.run_eval --checkpoint runs/blast/.../ck_15990.pt \
+        --chains data/chain_sequences.parquet --pairs data/pairs_curated.parquet \
+        --splits data/splits_blast.parquet --part test --max-len 256 \
+        --out results/eval_blast.json
+    python -m rnareact.eval.identity_curve \
+        --chains data/chain_sequences.parquet --splits data/splits_blast.parquet \
+        --eval results/eval_blast.json --out results/identity_curve_blast
+
+`--splits` is not optional for `run_eval`: without it the holdout is a hash
+slice of every structure, which overlaps a structural training set and scores
+trained-on structures as held out.
+
 ## Reproducing it
 
     bash env/setup.sh                                     # conda environment

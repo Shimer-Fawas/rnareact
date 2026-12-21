@@ -35,6 +35,14 @@ dependencies:
   - requests
   - pytest
   - cd-hit=4.8.1           # sequence-identity clustering for the split
+  # BLAST is load-bearing, not an alternative to cd-hit. cd-hit-est refuses
+  # any threshold below 0.80 ("invalid clstr threshold, should >=0.8"), and it
+  # scores identity against the LONGER sequence, so a 21-nt chain wholly
+  # contained in a 70-nt training chain reads as 30% identical and is not
+  # clustered -- even though the model has seen that exact sequence. On this
+  # dataset that left 84 exact duplicates and 42 contained fragments straddling
+  # a 90% split. cluster_blast.py and rnareact.eval.identity_curve both need it.
+  - blast=2.17.*
   - infernal=1.1.4         # Rfam family assignment for the orphan set
   - viennarna=2.6.*        # SHAPE-directed folding, the arm-B baseline
   - pip:
