@@ -121,10 +121,36 @@ def swap_language_model(
     reinitialised: tuple[str, ...] = ()
     if embed_dim != previous_dim:
         old = embedder.rna_fm_reduction
-        embedder.rna_fm_reduction = nn.Linear(embed_dim + c_m, c_m).to(
+        new = nn.Linear(embed_dim + c_m, c_m).to(
             device=old.weight.device, dtype=old.weight.dtype
         )
-        reinitialised = ("msa_embedder.rna_fm_reduction",)
+        # RhoFold+ calls this as
+        #     rna_fm_reduction(cat([token_representations, msa_fea], -1))
+        # so the first rna_fm_dim input columns carry the language model and
+        # the last c_m carry the MSA track.
+        #
+        # Default-initialising the whole layer fed random 1408 -> 256 output
+        # into a pretrained trunk: train-mode pair_fea reached std 16 against
+        # 9.9 in eval, the loss sat at chance (~20.3, against 5*ln(36) = 17.9
+        # for uniform), gradient norms hit 1e12, and the run went non-finite by
+        # step 20 once one of them overflowed and clip_grad_norm_ propagated
+        # the inf into every gradient.
+        #
+        # So carry the MSA columns and bias over unchanged and start the
+        # language-model columns at zero -- the same zero-initialisation the
+        # reactivity encoder uses. At init the arm is pretrained RhoFold+ with
+        # its language model contributing nothing, which is a defined starting
+        # point, and the RiNALMo pathway grows from there. It is NOT identical
+        # to pretrained RhoFold+, which did use RNA-FM's contribution; that is
+        # a real difference and belongs in the ablation's description.
+        with torch.no_grad():
+            new.weight.zero_()
+            new.weight[:, embed_dim:].copy_(old.weight[:, previous_dim:])
+            if old.bias is not None and new.bias is not None:
+                new.bias.copy_(old.bias)
+        embedder.rna_fm_reduction = new
+        reinitialised = ("msa_embedder.rna_fm_reduction (language-model columns "
+                         "zero-initialised, MSA columns carried over)",)
 
     frozen = 0
     if freeze:

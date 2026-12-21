@@ -192,6 +192,15 @@ def train_step(
     # Everything the losses touch has to be on the same device as the logits.
     batch = move_batch(batch, device)
 
+    if arm.get("reactivity"):
+        mask = batch.get("reactivity_mask", None)
+        if mask is None or float(mask.sum()) == 0.0:
+            raise ValueError(
+                "this arm conditions on reactivity but the batch carries no "
+                "measured positions, so the encoder would see a constant and "
+                "the arm would score as a_baseline with extra parameters. "
+                "Join the reactivity table into load_structures first."
+            )
     if arm.get("reactivity") == "learned":
         target = getattr(model, "module", model)
         target.set_reactivity(

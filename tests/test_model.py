@@ -315,9 +315,49 @@ class TestLanguageModelSwap:
         model = self._Rho()
         report = swap_language_model(model, self._Rinalmo())
         assert report.embed_dim == 1280 and report.previous_dim == 640
-        assert report.reinitialised == ("msa_embedder.rna_fm_reduction",)
+        assert len(report.reinitialised) == 1
+        assert "rna_fm_reduction" in report.reinitialised[0]
         assert report.confounded_with_pretrained()
         assert model.msa_embedder.rna_fm_reduction.in_features == 1280 + C_M
+
+    def test_the_language_model_columns_start_at_zero(self):
+        """Default-initialising the resized projection fed random 1408 -> 256
+        output into a pretrained trunk: the loss sat at chance, gradient norms
+        reached 1e12, and the run went non-finite by step 20."""
+        from rnareact.model.language_model import swap_language_model
+
+        model = self._Rho()
+        swap_language_model(model, self._Rinalmo())
+        weight = model.msa_embedder.rna_fm_reduction.weight
+        assert torch.count_nonzero(weight[:, :1280]) == 0, (
+            "the language-model columns must start at zero"
+        )
+
+    def test_the_msa_columns_and_bias_are_carried_over(self):
+        from rnareact.model.language_model import swap_language_model
+
+        model = self._Rho()
+        before = model.msa_embedder.rna_fm_reduction
+        kept_weight = before.weight[:, 640:].clone()
+        kept_bias = before.bias.clone()
+        swap_language_model(model, self._Rinalmo())
+        after = model.msa_embedder.rna_fm_reduction
+        assert torch.equal(after.weight[:, 1280:], kept_weight)
+        assert torch.equal(after.bias, kept_bias)
+
+    def test_the_language_model_cannot_change_the_output_at_init(self):
+        """The whole point of the zero columns: at step 0 this arm is
+        pretrained RhoFold+ with its language model contributing nothing."""
+        from rnareact.model.language_model import swap_language_model
+
+        model = self._Rho()
+        swap_language_model(model, self._Rinalmo())
+        reduction = model.msa_embedder.rna_fm_reduction
+        msa = torch.randn(1, 7, C_M)
+        a = torch.cat([torch.randn(1, 7, 1280), msa], dim=-1)
+        b = torch.cat([torch.randn(1, 7, 1280) * 50, msa], dim=-1)
+        with torch.no_grad():
+            assert torch.allclose(reduction(a), reduction(b), atol=1e-6)
 
     def test_same_dim_swap_is_not_confounded(self):
         """A 640-dim variant keeps the pretrained projection."""

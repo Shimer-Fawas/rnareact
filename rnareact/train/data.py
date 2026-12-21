@@ -450,7 +450,13 @@ def collate(examples: list[StructureExample], *, atom_pairs=TABLE_ATOM_PAIRS) ->
         # RhoFold takes [batch, msa_depth, L]; a single sequence is depth 1.
         "tokens": torch.from_numpy(example.tokens).view(1, 1, length),
         "fm_tokens": torch.from_numpy(example.tokens).view(1, length),
+        # No reactivity profile is joined into this loader yet: the RMDB
+        # table covers 186 structures (9 distinct molecules) and is not read
+        # here at all. The zeros are a placeholder, and reactivity_mask marks
+        # them as unmeasured so a conditioning arm raises instead of silently
+        # learning from a constant.
         "reactivity": torch.zeros(1, length),
+        "reactivity_mask": torch.zeros(1, length),
         "distance_targets": {},
         "distance_masks": {},
         "lw_labels": torch.from_numpy(example.lw_labels).unsqueeze(0),

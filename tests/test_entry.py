@@ -76,7 +76,8 @@ class TestAssembly:
             )
             swap = meta["language_model_swap"]
             assert swap["confounded_with_pretrained"] is True
-            assert "msa_embedder.rna_fm_reduction" in swap["reinitialised"]
+            assert any("rna_fm_reduction" in entry
+                       for entry in swap["reinitialised"])
 
     def test_learned_arm_wraps_and_trains_the_encoder_alongside_the_model(self):
         """It must train the encoder *and* the structure network. Training only

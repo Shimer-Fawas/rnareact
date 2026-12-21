@@ -239,6 +239,7 @@ class TestTrainStep:
         model = ReactivityConditionedRhoFold(bare, require_reactivity=True)
         heads = make_heads()
         batch = make_batch()
+        batch["reactivity_mask"] = torch.ones_like(batch["reactivity"])
         opt = torch.optim.Adam(
             [p for p in list(model.parameters()) + list(heads.parameters())
              if p.requires_grad], lr=1e-3,
@@ -247,6 +248,38 @@ class TestTrainStep:
                             arm={"reactivity": "learned"}, precision="fp32",
                             forward_mode="full")
         assert logged["total"] >= 0 and logged["recycles"] == RECYCLES
+
+    def test_a_conditioning_arm_refuses_an_unmeasured_profile(self):
+        """collate() emits a zero reactivity placeholder because no profile is
+        joined into the loader. An arm that conditions on it would learn from a
+        constant and score as a_baseline with extra parameters."""
+        from rnareact.model.conditioning import ReactivityConditionedRhoFold
+
+        model = ReactivityConditionedRhoFold(StubRhoFold(),
+                                             require_reactivity=True)
+        heads = make_heads()
+        batch = make_batch()
+        batch["reactivity_mask"] = torch.zeros_like(batch["reactivity"])
+        opt = torch.optim.Adam(
+            [p for p in list(model.parameters()) + list(heads.parameters())
+             if p.requires_grad], lr=1e-3,
+        )
+        with pytest.raises(ValueError, match="no measured positions"):
+            train_step(model, heads, batch, opt,
+                       arm={"reactivity": "learned"}, precision="fp32",
+                       forward_mode="full")
+
+    def test_an_unimplemented_mode_is_refused_before_training(self):
+        """b_2d_prior and c_tabulated are declared in ARMS but build_model
+        implements no conditioning for them, so they would train as the
+        baseline and report an identical result."""
+        from rnareact.train import entry
+        from tests.test_step import StubRhoFold as _Stub
+
+        with pytest.raises(SystemExit, match="would train as the"):
+            entry.build_model("b_2d_prior", rhofold_factory=_Stub,
+                              rhofold_ckpt=None, rinalmo_loader=None,
+                              rinalmo_ckpt=None, bin_ranges=None, device="cpu")
 
 
 class TestTrunkForward:

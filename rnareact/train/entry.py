@@ -156,6 +156,14 @@ def build_model(
         }
 
     # 4. Reactivity conditioning, which renames the embedder's parameters.
+    mode = arm["reactivity"]
+    if mode not in (False, "learned"):
+        raise SystemExit(
+            f"arm reactivity mode {mode!r} is declared in ARMS but no "
+            f"conditioning is built for it, so this arm would train as the "
+            f"baseline and report a result indistinguishable from a_baseline. "
+            f"Implement it in build_model before running this arm."
+        )
     if arm["reactivity"] == "learned":
         model = ReactivityConditionedRhoFold(model, require_reactivity=True)
         metadata["conditioning"] = "learned, zero-initialised"
